@@ -15,6 +15,7 @@ pub mod path_list {
 }
 pub mod path_link;
 mod persistence;
+mod project_identity;
 pub mod searchable;
 pub mod security_modal;
 pub mod shared_screen;
@@ -33,11 +34,13 @@ pub use dock::Panel;
 pub use multi_workspace::{
     CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
     MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewThread,
-    NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup, ProjectGroupKey,
-    RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent, SidebarHandle,
-    SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, sidebar_side_context_menu,
+    NextProject, NextThread, Placed, Placement, PreviousProject, PreviousThread, ProjectGroup,
+    ProjectGroupKey, RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent,
+    SidebarHandle, SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, WindowProject,
+    sidebar_side_context_menu,
 };
 pub use path_list::{PathList, SerializedPathList};
+pub use project_identity::ProjectIdentity;
 pub use remote::RemoteConnectionIdentity;
 pub use toast_layer::{ToastAction, ToastLayer, ToastView};
 
@@ -98,11 +101,12 @@ pub use persistence::{
 use persistence::{SerializedWindowBounds, model::SerializedWorkspace};
 use postage::stream::Stream;
 use project::{
-    DirectoryLister, PathChange, Project, ProjectEntryId, ProjectHost, ProjectPath, ResolvedPath,
+    DirectoryLister, PathChange, Project, ProjectEntryId, ProjectPath, ResolvedPath,
     UpdatedEntriesSet, Worktree, WorktreeId, WorktreeSettings,
     debugger::{breakpoint_store::BreakpointStoreEvent, session::ThreadStatus},
     git_store::{GitStoreEvent, RepositoryEvent},
     project_settings::ProjectSettings,
+    root_plan::{KnownProjects, RootPlan, RootResolver, plan_roots},
     toolchain_store::ToolchainStoreEvent,
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
@@ -966,12 +970,15 @@ pub fn prompt_for_open_path_and_open(
     let multi_workspace_handle = window.window_handle().downcast::<MultiWorkspace>();
     cx.spawn_in(window, async move |workspace, cx| {
         let Some(OpenPathPromptResult {
-            paths,
+            mut paths,
             open_in_new_window,
         }) = paths.await.log_err().flatten()
         else {
             return;
         };
+        // A folder comes before the paths inside it, so that they join its
+        // worktree whatever order they were selected in.
+        paths.sort();
         if !open_in_new_window {
             let is_local = workspace
                 .read_with(cx, |workspace, cx| workspace.project().read(cx).is_local())
@@ -1018,7 +1025,7 @@ pub fn prompt_for_open_path_and_open(
             }
             if let Some(handle) = multi_workspace_handle {
                 if let Ok(task) = handle.update(cx, |multi_workspace, window, cx| {
-                    multi_workspace.open_project(paths, OpenMode::Activate, window, cx)
+                    multi_workspace.open_project(paths, window, cx)
                 }) {
                     task.await.log_err();
                 }
@@ -2305,10 +2312,23 @@ impl Workspace {
         open_mode: OpenMode,
         cx: &mut App,
     ) -> Task<anyhow::Result<OpenResult>> {
-        #[cfg(target_os = "windows")]
-        let wsl_path = abs_paths
-            .iter()
-            .find_map(|path| util::paths::WslPath::from_path(path));
+        let fs = app_state.fs.clone();
+        let plan = cx.spawn(async move |cx| local_root_plan(fs, &abs_paths, cx).await);
+        Self::new_local_planned(plan, app_state, requesting_window, env, init, open_mode, cx)
+    }
+
+    /// Opens a new local project with the roots of the plan. The project exists
+    /// once this returns, as session restore observes the project it creates;
+    /// only its roots wait for the plan.
+    pub(crate) fn new_local_planned(
+        plan: Task<RootPlan>,
+        app_state: Arc<AppState>,
+        requesting_window: Option<WindowHandle<MultiWorkspace>>,
+        env: Option<HashMap<String, String>>,
+        init: Option<Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>>,
+        open_mode: OpenMode,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<OpenResult>> {
         let project_handle = Project::local(
             app_state.client.clone(),
             app_state.managed_resources.clone(),
@@ -2323,38 +2343,26 @@ impl Workspace {
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
         cx.spawn(async move |cx| {
-            let mut paths_to_open = Vec::with_capacity(abs_paths.len());
-            for path in abs_paths.into_iter() {
-                if let Some(canonical) = app_state.fs.canonicalize(&path).await.ok() {
-                    paths_to_open.push(canonical)
-                } else {
-                    paths_to_open.push(path)
-                }
-            }
-
-            let serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
-
-            if let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths) {
-                paths_to_open = paths.ordered_paths().cloned().collect();
-            }
-
-            // Get project paths for all of the abs_paths
-            let mut project_paths: Vec<(PathBuf, Option<ProjectPath>)> =
-                Vec::with_capacity(paths_to_open.len());
-
-            for path in paths_to_open.into_iter() {
-                if let Some((_, project_entry)) = cx
-                    .update(|cx| {
-                        Workspace::project_path_for_path(project_handle.clone(), &path, true, cx)
-                    })
-                    .await
-                    .log_err()
-                {
-                    project_paths.push((path, Some(project_entry)));
-                } else {
-                    project_paths.push((path, None));
-                }
-            }
+            let plan = plan.await;
+            #[cfg(target_os = "windows")]
+            let wsl_path = plan
+                .paths()
+                .iter()
+                .find_map(|path| util::paths::WslPath::from_path(&path.requested));
+            let serialized_workspace = db.workspace_for_roots(plan.roots());
+            let opened = project_handle
+                .update(cx, |project, cx| {
+                    project
+                        .worktree_store()
+                        .update(cx, |worktree_store, cx| worktree_store.open_plan(&plan, cx))
+                })
+                .await;
+            let project_paths: Vec<(PathBuf, Option<ProjectPath>)> = plan
+                .paths()
+                .iter()
+                .zip(opened)
+                .map(|(path, opened)| (path.abs_path().to_path_buf(), opened.log_err()))
+                .collect();
 
             let workspace_id = if let Some(serialized_workspace) = serialized_workspace.as_ref() {
                 serialized_workspace.id
@@ -2416,9 +2424,13 @@ impl Workspace {
                     .map(|w| w.centered_layout)
                     .unwrap_or(false);
 
+                let abs_paths = project_paths
+                    .iter()
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>();
                 let (workspace, opening_items) =
                     window.update(cx, |multi_workspace, window, cx| {
-                        let workspace = cx.new(|cx| {
+                        let candidate = cx.new(|cx| {
                             let mut workspace = Workspace::new(
                                 Some(workspace_id),
                                 project_handle.clone(),
@@ -2426,36 +2438,46 @@ impl Workspace {
                                 window,
                                 cx,
                             );
-
                             workspace.centered_layout = centered_layout;
-
-                            // Call init callback to add items before window renders
-                            if let Some(init) = init {
-                                init(&mut workspace, window, cx);
-                            }
-
                             workspace
                         });
-                        let opening_items = workspace.update(cx, |workspace, _| {
-                            PendingWorkspaceItems::new(
-                                workspace,
-                                serialized_workspace,
-                                project_paths,
-                            )
-                        });
-                        match open_mode {
-                            OpenMode::Activate => {
-                                multi_workspace.activate(workspace.clone(), None, window, cx);
-                            }
-                            OpenMode::Add => {
-                                multi_workspace.add(workspace.clone(), &*window, cx);
-                            }
+                        let placement = match open_mode {
+                            OpenMode::Activate => Placement::Activate { source: None },
+                            OpenMode::Add => Placement::Background,
                             OpenMode::NewWindow => {
-                                unreachable!()
+                                unreachable!("a new window is not placed in another")
                             }
+                        };
+                        let placed = multi_workspace.place(candidate, placement, window, cx);
+                        // Before the window renders, so that items it adds show at once.
+                        if let Some(init) = init {
+                            placed
+                                .workspace()
+                                .update(cx, |workspace, cx| init(workspace, window, cx));
                         }
-                        (workspace, opening_items)
+                        let opening_items = match &placed {
+                            Placed::Inserted(workspace) => {
+                                Some(workspace.update(cx, |workspace, _| {
+                                    PendingWorkspaceItems::new(
+                                        workspace,
+                                        serialized_workspace,
+                                        project_paths,
+                                    )
+                                }))
+                            }
+                            Placed::Existing(_) => None,
+                        };
+                        (placed.workspace().clone(), opening_items)
                     })?;
+                let Some(opening_items) = opening_items else {
+                    // Another request opened these roots in the window meanwhile.
+                    let target = WorkspaceOpenTarget {
+                        window,
+                        workspace,
+                        visible: OpenVisible::All,
+                    };
+                    return open_paths_in_workspace(target, abs_paths, open_mode, cx).await;
+                };
                 (window, workspace, opening_items)
             } else {
                 let window_bounds_override = window_bounds_env_override();
@@ -2594,6 +2616,23 @@ impl Workspace {
 
     pub fn project_group_key(&self, cx: &App) -> ProjectGroupKey {
         self.project.read(cx).project_group_key(cx)
+    }
+
+    /// `None` for a collaboration guest's project.
+    pub fn identity(&self, cx: &App) -> Option<ProjectIdentity> {
+        ProjectIdentity::of(self.project.read(cx), cx)
+    }
+
+    /// What reopens this workspace as it is saved, its roots in their order:
+    /// `None` when it is not saved, or is a collaboration guest's.
+    pub fn session_workspace(&self, cx: &App) -> Option<SessionWorkspace> {
+        let ProjectIdentity { location, .. } = self.identity(cx)?;
+        Some(SessionWorkspace {
+            workspace_id: self.database_id?,
+            location,
+            paths: PathList::new(&self.root_paths(cx)),
+            window_id: None,
+        })
     }
 
     pub fn weak_handle(&self) -> WeakEntity<Self> {
@@ -5634,6 +5673,18 @@ impl Workspace {
         })
     }
 
+    fn show_project_path_errors(&mut self, errors: Vec<anyhow::Error>, cx: &mut Context<Self>) {
+        for error in errors {
+            if error.error_code() == proto::ErrorCode::DevServerProjectPathDoesNotExist {
+                if let Some(path) = error.error_tag("path") {
+                    self.show_error(format!("'{path}' does not exist"), cx)
+                }
+            } else {
+                self.show_error(format!("{error}"), cx)
+            }
+        }
+    }
+
     fn open_readme(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         if WorkspaceSettings::get_global(cx).on_new_window != settings::OnNewWindow::Readme
             || self.items(cx).next().is_some()
@@ -8053,6 +8104,20 @@ impl Workspace {
                 self.force_remove_pane(&pane, &None, window, cx);
             }
         }
+    }
+
+    /// Stops storing this workspace, so that the workspace that reopens its
+    /// project owns the saved state.
+    pub(crate) fn give_up_saved_state(&mut self) {
+        self.database_id.take();
+        self.leave_session();
+    }
+
+    /// Stops storing this workspace as a part of the session.
+    pub(crate) fn leave_session(&mut self) {
+        self.session_id.take();
+        self._schedule_serialize_workspace.take();
+        self._serialize_workspace_task.take();
     }
 
     fn remove_from_session(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
@@ -11052,7 +11117,7 @@ pub async fn restore_multiworkspace(
     } = multi_workspace;
 
     let workspace_result = cx
-        .update(|cx| open_saved_workspace(&active_workspace, app_state.clone(), false, cx))
+        .update(|cx| open_saved_workspace(&active_workspace, app_state.clone(), None, false, cx))
         .await;
 
     let window_handle = match workspace_result {
@@ -11071,7 +11136,7 @@ pub async fn restore_multiworkspace(
             let mut fallback_handle = None;
             for key in &state.project_groups {
                 let key: ProjectGroupKey = key.clone().into();
-                let paths = key.path_list().paths().to_vec();
+                let paths = key.path_list().ordered_paths().cloned().collect::<Vec<_>>();
                 match cx
                     .update(|cx| {
                         Workspace::new_local(
@@ -11111,9 +11176,12 @@ pub async fn restore_multiworkspace(
     Ok(window_handle)
 }
 
+/// Opens a saved local workspace, its roots in their saved order, in the
+/// requesting window or a new one.
 pub fn open_saved_workspace(
     saved: &SessionWorkspace,
     app_state: Arc<AppState>,
+    requesting_window: Option<WindowHandle<MultiWorkspace>>,
     keeps_saved_state_while_restoring: bool,
     cx: &mut App,
 ) -> impl Future<Output = anyhow::Result<WindowHandle<MultiWorkspace>>> + use<> {
@@ -11121,7 +11189,7 @@ pub fn open_saved_workspace(
         open_workspace_by_id(
             saved.workspace_id,
             app_state,
-            None,
+            requesting_window,
             keeps_saved_state_while_restoring,
             cx,
         )
@@ -11136,9 +11204,9 @@ pub fn open_saved_workspace(
                 as Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>
         });
         Workspace::new_local(
-            saved.paths.paths().to_vec(),
+            saved.paths.ordered_paths().cloned().collect(),
             app_state,
-            None,
+            requesting_window,
             None,
             init,
             OpenMode::Add,
@@ -11172,7 +11240,7 @@ pub async fn apply_restored_multiworkspace_state(
                 continue;
             }
             let mut resolved_paths = Vec::new();
-            for path in key.path_list().paths() {
+            for path in key.path_list().ordered_paths() {
                 if key.host().is_none()
                     && let Some(common_dir) =
                         project::discover_root_repo_common_dir(path, fs.as_ref()).await
@@ -11633,62 +11701,6 @@ pub struct WorkspaceOpenTarget {
     pub visible: OpenVisible,
 }
 
-fn matches_remote_location(
-    connection: &RemoteConnectionOptions,
-    requested: &RemoteConnectionOptions,
-) -> bool {
-    match (connection, requested) {
-        (RemoteConnectionOptions::Ssh(_), RemoteConnectionOptions::Ssh(_)) => {
-            connection.identity() == requested.identity()
-        }
-        (RemoteConnectionOptions::Wsl(connection), RemoteConnectionOptions::Wsl(requested)) => {
-            // The WSL username is not consistently populated in the workspace location, so ignore it for now.
-            connection.distro_name == requested.distro_name
-        }
-        (
-            RemoteConnectionOptions::Docker(connection),
-            RemoteConnectionOptions::Docker(requested),
-        ) => connection.container_id == requested.container_id,
-        #[cfg(any(test, feature = "test-support"))]
-        (RemoteConnectionOptions::Mock(connection), RemoteConnectionOptions::Mock(requested)) => {
-            connection.id == requested.id
-        }
-        _ => false,
-    }
-}
-
-fn matches_requested_host(project: &Project, requested: &ProjectHost<'_>, cx: &App) -> bool {
-    match requested {
-        ProjectHost::Local => project.is_local(),
-        ProjectHost::Remote(requested) => {
-            let Some(connection) = project.remote_connection_options(cx) else {
-                return false;
-            };
-
-            if !matches_remote_location(connection, requested) {
-                return false;
-            }
-
-            match (connection, *requested) {
-                (
-                    RemoteConnectionOptions::Ssh(options),
-                    RemoteConnectionOptions::Ssh(requested_options),
-                ) => {
-                    // SSH arguments can override the host and user.
-                    // Normalize the args to make None == Some(vec![]) for comparison.
-                    options.args.as_deref().unwrap_or_default()
-                        == requested_options.args.as_deref().unwrap_or_default()
-                }
-                (
-                    RemoteConnectionOptions::Docker(options),
-                    RemoteConnectionOptions::Docker(requested_options),
-                ) => options.remote_user == requested_options.remote_user,
-                _ => true,
-            }
-        }
-    }
-}
-
 pub fn workspace_windows_for_location<'a>(
     serialized_location: &'a SerializedWorkspaceLocation,
     cx: &'a App,
@@ -11698,40 +11710,27 @@ pub fn workspace_windows_for_location<'a>(
         .filter_map(|window| window.downcast::<MultiWorkspace>())
         .filter(move |multi_workspace| {
             multi_workspace.read(cx).is_ok_and(|multi_workspace| {
-                multi_workspace.workspaces().any(|workspace| {
-                    let project = workspace.read(cx).project.read(cx);
-
-                    match (project.remote_connection_options(cx), serialized_location) {
-                        (Some(connection), SerializedWorkspaceLocation::Remote(requested)) => {
-                            matches_remote_location(connection, requested)
-                        }
-                        (None, SerializedWorkspaceLocation::Local) => project.is_local(),
-                        _ => false,
-                    }
+                multi_workspace.members().any(|workspace| {
+                    project_identity::is_at(
+                        workspace.read(cx).project.read(cx),
+                        serialized_location,
+                        cx,
+                    )
                 })
             })
         })
 }
 
 fn preferred_workspace_target(
-    host: &ProjectHost<'_>,
+    host: &SerializedWorkspaceLocation,
     visible: OpenVisible,
     cx: &App,
 ) -> Option<WorkspaceOpenTarget> {
     let target_for_window = |window: WindowHandle<MultiWorkspace>| {
-        let multi_workspace = window.read(cx).ok()?;
-        let active_workspace = multi_workspace.workspace();
-        let matches_host = |workspace: &Entity<Workspace>| {
-            matches_requested_host(workspace.read(cx).project.read(cx), host, cx)
-        };
-
-        let workspace = if matches_host(active_workspace) {
-            active_workspace
-        } else {
-            multi_workspace
-                .workspaces()
-                .find(|workspace| *workspace != active_workspace && matches_host(workspace))?
-        };
+        let workspace = window.read(cx).ok()?.members().find(|workspace| {
+            let project = workspace.read(cx).project.read(cx);
+            project_identity::is_at(project, host, cx) && !project.is_disconnected(cx)
+        })?;
 
         Some(WorkspaceOpenTarget {
             window,
@@ -11757,37 +11756,166 @@ fn preferred_workspace_target(
     }
 }
 
-/// `ssh://` URL paths arrive unconverted, because each remote has its own path style. Every
-/// candidate converts its own copy, so the caller's paths reach a fresh connection unchanged.
-fn paths_for_candidate<'a>(
-    abs_paths: &'a [impl AsRef<Path>],
-    host: &ProjectHost<'_>,
-    path_style: PathStyle,
-) -> Vec<&'a Path> {
-    abs_paths
-        .iter()
-        .map(|path| {
-            let path = path.as_ref();
-            match (host, path.to_str()) {
-                (ProjectHost::Remote(_), Some(url_path)) => {
-                    Path::new(util::paths::url_path_to_path(url_path, path_style))
+/// Plans opening the paths in a new local project.
+pub async fn local_root_plan(fs: Arc<dyn Fs>, paths: &[PathBuf], cx: &mut AsyncApp) -> RootPlan {
+    let location = SerializedWorkspaceLocation::Local;
+    let known = cx.update(|cx| KnownWorkspaces::new(&location, cx));
+    plan_roots(&RootResolver::Local(fs), PathStyle::local(), paths, &known).await
+}
+
+/// The workspaces on a location that are open or saved, each with its roots as
+/// it has them.
+struct KnownWorkspaces {
+    location: SerializedWorkspaceLocation,
+    open: Vec<PathList>,
+    db: WorkspaceDb,
+}
+
+impl KnownWorkspaces {
+    fn new(location: &SerializedWorkspaceLocation, cx: &App) -> Self {
+        let open = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<MultiWorkspace>()?.read(cx).ok())
+            .flat_map(|multi_workspace| {
+                multi_workspace
+                    .workspaces_on_host(location, cx)
+                    .map(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|roots| !roots.is_empty())
+            .collect();
+        Self {
+            location: location.clone(),
+            open,
+            db: WorkspaceDb::global(cx),
+        }
+    }
+}
+
+impl KnownProjects for KnownWorkspaces {
+    fn open_with_roots(&self, roots: &PathList) -> Option<PathList> {
+        self.open.iter().find(|open| *open == roots).cloned()
+    }
+
+    fn with_roots(&self, roots: &PathList) -> Option<PathList> {
+        self.open_with_roots(roots)
+            .or_else(|| self.db.saved_roots(roots.paths(), &self.location))
+    }
+}
+
+/// Plans opening the paths in a new project on the remote host, through a
+/// member of `window`, or of any window, that is connected to it. `None` when
+/// no member is, as only the host can tell where its paths lead.
+///
+/// A reconnecting member of `window` is awaited. Without a `window`, the paths
+/// are planned as typed instead: nothing shows that the request waits until
+/// they match a project, which is then shown while it reconnects.
+pub async fn remote_root_plan(
+    paths: &[PathBuf],
+    connection_options: &RemoteConnectionOptions,
+    window: Option<WindowHandle<MultiWorkspace>>,
+    cx: &mut AsyncApp,
+) -> Option<RootPlan> {
+    let location = SerializedWorkspaceLocation::Remote(connection_options.clone());
+    let candidates = cx.update(|cx| {
+        let windows = match window {
+            Some(window) => vec![window],
+            None => cx
+                .windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .collect(),
+        };
+        let mut candidates = Vec::new();
+        for window in windows {
+            let Ok(multi_workspace) = window.read(cx) else {
+                continue;
+            };
+            for workspace in multi_workspace.workspaces_on_host(&location, cx) {
+                if let Some(client) = workspace.read(cx).project().read(cx).remote_client() {
+                    candidates.push(client);
                 }
-                _ => path,
             }
-        })
-        .collect()
+        }
+        // Only a connected one can be asked at once.
+        candidates.sort_by_key(|client| {
+            client.read(cx).connection_state() == remote::ConnectionState::Reconnecting
+        });
+        candidates
+    });
+    for remote_client in candidates {
+        let path_style = cx.update(|cx| remote_client.read(cx).path_style());
+        // `ssh://` URL paths arrive unconverted, as each host has its own path style.
+        let paths = paths
+            .iter()
+            .map(|path| match path.to_str() {
+                Some(url_path) => {
+                    PathBuf::from(util::paths::url_path_to_path(url_path, path_style))
+                }
+                None => path.clone(),
+            })
+            .collect::<Vec<_>>();
+        let is_reconnecting = cx.update(|cx| {
+            remote_client.read(cx).connection_state() == remote::ConnectionState::Reconnecting
+        });
+        let resolver = if window.is_none() && is_reconnecting {
+            RootResolver::AsTyped
+        } else if remote_connection_after_reconnect(&remote_client, cx)
+            .await
+            .is_some()
+        {
+            RootResolver::Remote(cx.update(|cx| remote_client.read(cx).proto_client()))
+        } else {
+            continue;
+        };
+        let known = cx.update(|cx| KnownWorkspaces::new(&location, cx));
+        return Some(plan_roots(&resolver, path_style, &paths, &known).await);
+    }
+    None
+}
+
+/// The client's connection once a reconnect it is in has ended, or `None`
+/// when it has lost the connection.
+pub async fn remote_connection_after_reconnect(
+    remote_client: &Entity<remote::RemoteClient>,
+    cx: &mut AsyncApp,
+) -> Option<Arc<dyn RemoteConnection>> {
+    if cx.update(|cx| remote_client.read(cx).connection_state())
+        == remote::ConnectionState::Reconnecting
+    {
+        let (reconnect_ended_tx, reconnect_ended_rx) = oneshot::channel();
+        let mut reconnect_ended_tx = Some(reconnect_ended_tx);
+        let _subscription = cx.update(|cx| {
+            cx.observe(remote_client, move |remote_client, cx| {
+                if remote_client.read(cx).connection_state()
+                    != remote::ConnectionState::Reconnecting
+                    && let Some(reconnect_ended_tx) = reconnect_ended_tx.take()
+                {
+                    reconnect_ended_tx.send(()).ok();
+                }
+            })
+        });
+        reconnect_ended_rx.await.ok();
+    }
+    cx.update(|cx| remote_client.read(cx).remote_connection())
 }
 
 pub fn find_existing_workspace(
-    abs_paths: &[impl AsRef<Path>],
+    plan: &RootPlan,
     open_options: &OpenOptions,
-    host: &ProjectHost<'_>,
+    host: &SerializedWorkspaceLocation,
     cx: &mut AsyncApp,
 ) -> Option<WorkspaceOpenTarget> {
     cx.update(|cx| {
         let mut existing = None;
         let mut best_match = None;
         let active_window = cx.active_window();
+        let abs_paths = plan.abs_paths().collect::<Vec<_>>();
+        let identity = ProjectIdentity::planned(plan, host.clone());
+        // A project with only the outer of two nested roots holds every path,
+        // but it is another project.
+        let roots_nest = plan.roots_nest();
 
         if open_options.workspace_matching != WorkspaceMatching::None {
             for window in cx
@@ -11796,35 +11924,42 @@ pub fn find_existing_workspace(
                 .filter_map(|window| window.downcast::<MultiWorkspace>())
             {
                 if let Ok(multi_workspace) = window.read(cx) {
-                    let active_workspace = multi_workspace.workspace();
-                    for workspace in std::iter::once(active_workspace).chain(
-                        multi_workspace
-                            .workspaces()
-                            .filter(|workspace| *workspace != active_workspace),
-                    ) {
+                    for workspace in multi_workspace.members() {
                         let workspace_ref = workspace.read(cx);
                         let project = workspace_ref.project.read(cx);
 
-                        if !matches_requested_host(project, host, cx) {
+                        if !project_identity::is_at(project, host, cx) {
                             continue;
                         }
 
-                        let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
                         let visibility = match open_options.workspace_matching {
                             WorkspaceMatching::None => None,
                             WorkspaceMatching::MatchExact => {
-                                project.visibility_for_paths(&paths, true, cx)
+                                if !roots_nest
+                                    || workspace_ref
+                                        .identity(cx)
+                                        .is_some_and(|other| other.same_project(&identity))
+                                {
+                                    project.visibility_for_paths(&abs_paths, true, cx)
+                                } else {
+                                    None
+                                }
                             }
                             WorkspaceMatching::MatchSubpaths => {
-                                project.visibility_for_subpaths(&paths, cx)
+                                project.visibility_for_subpaths(&abs_paths, cx)
                             }
                             WorkspaceMatching::MatchSubdirectory => {
-                                project.visibility_for_paths(&paths, false, cx)
+                                project.visibility_for_paths(&abs_paths, false, cx)
                             }
                         };
 
-                        let match_priority = visibility
-                            .map(|visible| (visible, Some(window.into()) == active_window));
+                        let match_priority = visibility.map(|visible| {
+                            (
+                                visible,
+                                !project.is_disconnected(cx),
+                                Some(window.into()) == active_window,
+                            )
+                        });
                         if match_priority > best_match {
                             existing = Some(WorkspaceOpenTarget {
                                 window,
@@ -11847,9 +11982,8 @@ pub fn find_existing_workspace(
                 let workspace = target.workspace.read(cx);
                 let project = workspace.project.read(cx);
                 let path_style = workspace.path_style(cx);
-                let paths = paths_for_candidate(abs_paths, host, path_style);
 
-                !paths.iter().any(|path| {
+                !abs_paths.iter().any(|path| {
                     let path = util::paths::SanitizedPath::new(path);
 
                     project
@@ -11874,7 +12008,28 @@ pub fn find_existing_workspace(
             }
         }
 
+        if existing.is_none() {
+            existing = requesting_window_workspace(&identity, open_options, cx);
+        }
+
         existing
+    })
+}
+
+/// Opening into a given window adds a workspace to it, so the workspace already
+/// there that is the project opening the paths leads to is reused rather than
+/// duplicated, even when workspace matching is off.
+pub fn requesting_window_workspace(
+    identity: &ProjectIdentity,
+    open_options: &OpenOptions,
+    cx: &App,
+) -> Option<WorkspaceOpenTarget> {
+    let window = open_options.window_to_open_in()?;
+    let workspace = window.read(cx).ok()?.find(identity, cx)?;
+    Some(WorkspaceOpenTarget {
+        window,
+        workspace,
+        visible: OpenVisible::All,
     })
 }
 
@@ -11882,9 +12037,13 @@ pub fn find_existing_workspace(
 /// given paths, and how broadly to match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WorkspaceMatching {
-    /// Always open a new workspace. No matching against existing worktrees.
+    /// No matching against existing worktrees. Opening into a requesting
+    /// window still reuses its workspace with exactly the roots the paths would
+    /// get, as the window's project list cannot tell two such workspaces apart.
     None,
-    /// Match paths against existing worktree roots and files within them.
+    /// Match paths against existing worktree roots and files within them. Roots
+    /// that lie inside one another, as a saved project or the order of the
+    /// paths gives them, only match a workspace with all of them.
     #[default]
     MatchExact,
     /// Match files and directories inside existing worktrees, excluding the
@@ -11929,6 +12088,12 @@ impl Default for OpenOptions {
 }
 
 impl OpenOptions {
+    /// The window that a workspace is added to, unless it gets a new one.
+    pub fn window_to_open_in(&self) -> Option<WindowHandle<MultiWorkspace>> {
+        self.requesting_window
+            .filter(|_| self.open_mode != OpenMode::NewWindow)
+    }
+
     fn should_reuse_existing_window(&self) -> bool {
         !matches!(
             self.workspace_matching,
@@ -11990,10 +12155,12 @@ pub fn open_workspace_by_id(
                     workspace.keeps_saved_state_while_restoring = keeps_saved_state_while_restoring;
                     workspace
                 });
+                let Placed::Inserted(workspace) = multi_workspace.add(workspace, window, cx) else {
+                    unreachable!("a project without roots is no member's project");
+                };
                 let opening_items = workspace.update(cx, |workspace, _| {
                     PendingWorkspaceItems::new(workspace, Some(serialized_workspace), Vec::new())
                 });
-                multi_workspace.add(workspace.clone(), &*window, cx);
                 (workspace, opening_items)
             })?;
             (window, workspace, opening_items)
@@ -12051,6 +12218,59 @@ pub fn open_workspace_by_id(
     })
 }
 
+/// Opens the paths in a workspace that is already in its window. It stays in
+/// the background with [`OpenMode::Add`].
+pub async fn open_paths_in_workspace(
+    target: WorkspaceOpenTarget,
+    abs_paths: Vec<PathBuf>,
+    open_mode: OpenMode,
+    cx: &mut AsyncApp,
+) -> Result<OpenResult> {
+    let WorkspaceOpenTarget {
+        window,
+        workspace,
+        visible,
+    } = target;
+    let opened_items = window
+        .update(cx, |multi_workspace, window, cx| {
+            anyhow::ensure!(
+                multi_workspace.is_member(&workspace),
+                "the project was closed before its paths opened"
+            );
+            if open_mode != OpenMode::Add {
+                window.activate_window();
+                multi_workspace.activate(workspace.clone(), None, window, cx);
+            }
+            Ok(workspace.update(cx, |workspace, cx| {
+                workspace.open_paths(
+                    abs_paths,
+                    OpenOptions {
+                        visible: Some(visible),
+                        ..Default::default()
+                    },
+                    None,
+                    window,
+                    cx,
+                )
+            }))
+        })??
+        .await;
+    workspace.update(cx, |workspace, cx| {
+        for error in opened_items
+            .iter()
+            .flatten()
+            .filter_map(|item| item.as_ref().err())
+        {
+            workspace.show_error(format!("Error: {error}"), cx);
+        }
+    });
+    Ok(OpenResult {
+        window,
+        workspace,
+        opened_items,
+    })
+}
+
 pub fn open_paths(
     abs_paths: &[PathBuf],
     app_state: Arc<AppState>,
@@ -12060,8 +12280,13 @@ pub fn open_paths(
     let abs_paths = abs_paths.to_vec();
 
     cx.spawn(async move |cx| {
-        let mut reuse_target =
-            find_existing_workspace(&abs_paths, &open_options, &ProjectHost::Local, cx);
+        let plan = local_root_plan(app_state.fs.clone(), &abs_paths, cx).await;
+        let mut reuse_target = find_existing_workspace(
+            &plan,
+            &open_options,
+            &SerializedWorkspaceLocation::Local,
+            cx,
+        );
 
         let mut creation_window = open_options.requesting_window;
 
@@ -12077,7 +12302,11 @@ pub fn open_paths(
             if all_metadatas.into_iter().all(|file| !file.is_dir) {
                 reuse_target = cx
                     .update(|cx| {
-                        preferred_workspace_target(&ProjectHost::Local, OpenVisible::None, cx)
+                        preferred_workspace_target(
+                            &SerializedWorkspaceLocation::Local,
+                            OpenVisible::None,
+                            cx,
+                        )
                     })
                     .or(reuse_target);
             }
@@ -12104,23 +12333,15 @@ pub fn open_paths(
 
                     workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
                         .min_by_key(|window| Some(*window) != active_window)
-                        .filter(|window| {
-                            window
-                                .read(cx)
-                                .is_ok_and(|mw| mw.multi_workspace_enabled(cx))
-                        })
                 });
 
                 if let Some(window) = creation_window {
                     window
                         .update(cx, |multi_workspace, _, cx| {
-                            if AgentSettings::get_global(cx).threads_sidebar.auto_open {
+                            if multi_workspace.sidebar_enabled(cx)
+                                && AgentSettings::get_global(cx).threads_sidebar.auto_open
+                            {
                                 multi_workspace.open_sidebar(cx);
-                            } else {
-                                // Opening the sidebar is also what pins the
-                                // workspace we are about to navigate away from,
-                                // so pin it here to keep it in this window.
-                                multi_workspace.retain_active_workspace(cx);
                             }
                         })
                         .log_err();
@@ -12130,50 +12351,13 @@ pub fn open_paths(
 
         let open_in_dev_container = open_options.open_in_dev_container;
 
-        if let Some(WorkspaceOpenTarget {
-            window: target_window,
-            workspace: target_workspace,
-            visible: open_visible,
-        }) = reuse_target
-        {
-            let open_task = target_window
-                .update(cx, |multi_workspace, window, cx| {
-                    window.activate_window();
-                    multi_workspace.activate(target_workspace.clone(), None, window, cx);
-                    target_workspace.update(cx, |workspace, cx| {
-                        if open_in_dev_container {
-                            workspace.set_open_in_dev_container(true);
-                        }
-                        workspace.open_paths(
-                            abs_paths,
-                            OpenOptions {
-                                visible: Some(open_visible),
-                                ..Default::default()
-                            },
-                            None,
-                            window,
-                            cx,
-                        )
-                    })
-                })?
-                .await;
-
-            _ = target_window.update(cx, |multi_workspace, _, cx| {
-                let workspace = multi_workspace.workspace().clone();
-                workspace.update(cx, |workspace, cx| {
-                    for item in open_task.iter().flatten() {
-                        if let Err(e) = item {
-                            workspace.show_error(format!("Error: {e}"), cx);
-                        }
-                    }
+        if let Some(target) = reuse_target {
+            if open_in_dev_container {
+                target.workspace.update(cx, |workspace, _| {
+                    workspace.set_open_in_dev_container(true);
                 });
-            });
-
-            Ok(OpenResult {
-                window: target_window,
-                workspace: target_workspace,
-                opened_items: open_task,
-            })
+            }
+            open_paths_in_workspace(target, plan.paths_to_open(), OpenMode::Activate, cx).await
         } else {
             let init = if open_in_dev_container {
                 Some(Box::new(
@@ -12191,8 +12375,8 @@ pub fn open_paths(
             };
             let result = cx
                 .update(move |cx| {
-                    Workspace::new_local(
-                        abs_paths,
+                    Workspace::new_local_planned(
+                        Task::ready(plan),
                         app_state.clone(),
                         creation_window,
                         open_options.env,
@@ -12295,6 +12479,7 @@ pub fn create_and_open_local_file(
 
 pub fn open_remote_project_with_new_connection(
     window: WindowHandle<MultiWorkspace>,
+    placement: Placement,
     remote_connection: Arc<dyn RemoteConnection>,
     cancel_rx: oneshot::Receiver<()>,
     delegate: Arc<dyn RemoteClientDelegate>,
@@ -12343,8 +12528,7 @@ pub fn open_remote_project_with_new_connection(
             serialized_workspace,
             app_state,
             window,
-            None,
-            None,
+            placement,
             cx,
         )
         .await?;
@@ -12358,8 +12542,7 @@ pub fn open_remote_project_with_existing_connection(
     paths: Vec<PathBuf>,
     app_state: Arc<AppState>,
     window: WindowHandle<MultiWorkspace>,
-    provisional_project_group_key: Option<ProjectGroupKey>,
-    source_workspace: Option<WeakEntity<Workspace>>,
+    placement: Placement,
     cx: &mut AsyncApp,
 ) -> Task<Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
@@ -12373,12 +12556,32 @@ pub fn open_remote_project_with_existing_connection(
             serialized_workspace,
             app_state,
             window,
-            provisional_project_group_key,
-            source_workspace,
+            placement,
             cx,
         )
         .await
     })
+}
+
+/// A saved state has one owner. The workspace that a lost project is reopened as takes
+/// it over from the disconnected workspaces in other windows, or else they could store
+/// their old edits over newer ones.
+fn release_saved_state_of_disconnected_workspaces(workspace_id: WorkspaceId, cx: &mut App) {
+    let disconnected_workspaces = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>()?.read(cx).ok())
+        .flat_map(|multi_workspace| multi_workspace.workspaces())
+        .filter(|workspace| {
+            let workspace = workspace.read(cx);
+            workspace.database_id() == Some(workspace_id)
+                && workspace.project().read(cx).is_disconnected(cx)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for workspace in disconnected_workspaces {
+        workspace.update(cx, |workspace, _| workspace.give_up_saved_state());
+    }
 }
 
 async fn open_remote_project_inner(
@@ -12388,35 +12591,58 @@ async fn open_remote_project_inner(
     serialized_workspace: Option<SerializedWorkspace>,
     app_state: Arc<AppState>,
     window: WindowHandle<MultiWorkspace>,
-    provisional_project_group_key: Option<ProjectGroupKey>,
-    source_workspace: Option<WeakEntity<Workspace>>,
+    placement: Placement,
     cx: &mut AsyncApp,
 ) -> Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)> {
+    let (resolver, path_style, location) = project.read_with(cx, |project, cx| {
+        let remote_client = project
+            .remote_client()
+            .context("a remote project has a remote client")?;
+        let remote_client = remote_client.read(cx);
+        anyhow::Ok((
+            RootResolver::Remote(remote_client.proto_client()),
+            remote_client.path_style(),
+            SerializedWorkspaceLocation::Remote(remote_client.connection_options().clone()),
+        ))
+    })?;
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    let known = cx.update(|cx| KnownWorkspaces::new(&location, cx));
+    let plan = plan_roots(&resolver, path_style, &paths, &known).await;
+    // The paths as typed may name another saved workspace than the roots they
+    // lead to, whose saved state these roots must not take over.
+    let (workspace_id, serialized_workspace) = match db.saved_workspace(plan.roots(), &location) {
+        Some(saved) => (saved.id, Some(saved)),
+        None if serialized_workspace.is_some() => (db.next_id().await?, None),
+        None => (workspace_id, None),
+    };
+    let opened = project
+        .update(cx, |project, cx| {
+            project
+                .worktree_store()
+                .update(cx, |worktree_store, cx| worktree_store.open_plan(&plan, cx))
+        })
+        .await;
     let mut project_paths_to_open = vec![];
     let mut project_path_errors = vec![];
-
-    for path in paths {
-        let result = cx
-            .update(|cx| {
-                Workspace::project_path_for_path(project.clone(), path.as_path(), true, cx)
-            })
-            .await;
-        match result {
-            Ok((_, project_path)) => {
-                project_paths_to_open.push((path, Some(project_path)));
+    for (path, opened) in plan.paths().iter().zip(opened) {
+        match opened {
+            Ok(project_path) => {
+                project_paths_to_open.push((path.abs_path().to_path_buf(), Some(project_path)));
             }
-            Err(error) => {
-                project_path_errors.push(error);
-            }
-        };
+            Err(error) => project_path_errors.push(error.cloned()),
+        }
     }
 
     if project_paths_to_open.is_empty() {
         return Err(project_path_errors.pop().context("no paths given")?);
     }
 
-    let workspace = window.update(cx, |multi_workspace, window, cx| {
-        let new_workspace = cx.new(|cx| {
+    let open_mode = match &placement {
+        Placement::Background => OpenMode::Add,
+        Placement::Activate { .. } | Placement::Provisional(_) => OpenMode::Activate,
+    };
+    let placed = window.update(cx, |multi_workspace, window, cx| {
+        let candidate = cx.new(|cx| {
             let mut workspace = Workspace::new(
                 Some(workspace_id),
                 project.clone(),
@@ -12424,29 +12650,61 @@ async fn open_remote_project_inner(
                 window,
                 cx,
             );
-            workspace.update_history(cx);
-
-            if let Some(ref serialized) = serialized_workspace {
+            if let Some(serialized) = &serialized_workspace {
                 workspace.centered_layout = serialized.centered_layout;
             }
-
             workspace
         });
-
-        if let Some(project_group_key) = provisional_project_group_key.clone() {
-            multi_workspace.activate_provisional_workspace(
-                new_workspace.clone(),
-                project_group_key,
-                window,
-                cx,
-            );
-        } else {
-            multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
+        // The disconnected member that this project reopens.
+        let reopened = multi_workspace
+            .members()
+            .find(|member| {
+                let member = member.read(cx);
+                member.database_id() == Some(workspace_id)
+                    && member.project().read(cx).is_disconnected(cx)
+            })
+            .cloned();
+        match reopened {
+            Some(reopened) => multi_workspace.replace(&reopened, candidate, placement, window, cx),
+            None => multi_workspace.place(candidate, placement, window, cx),
         }
-        new_workspace
     })?;
+    let workspace = match placed {
+        Placed::Inserted(workspace) => workspace,
+        // Another request opened these roots in the window meanwhile.
+        Placed::Existing(workspace) => {
+            // The paths as the new project resolved them lie in the roots of
+            // the workspace, where a symlink would open another worktree.
+            let abs_paths = project.read_with(cx, |project, cx| {
+                project_paths_to_open
+                    .iter()
+                    .filter_map(|(_, project_path)| {
+                        project.absolute_path(project_path.as_ref()?, cx)
+                    })
+                    .collect()
+            });
+            let target = WorkspaceOpenTarget {
+                window,
+                workspace,
+                visible: OpenVisible::All,
+            };
+            let opened = open_paths_in_workspace(target, abs_paths, open_mode, cx).await?;
+            opened.workspace.update(cx, |workspace, cx| {
+                workspace.show_project_path_errors(project_path_errors, cx)
+            });
+            return Ok((
+                opened.workspace,
+                opened
+                    .opened_items
+                    .into_iter()
+                    .map(|item| item?.ok())
+                    .collect(),
+            ));
+        }
+    };
+    workspace.update(cx, |workspace, cx| workspace.update_history(cx));
+    cx.update(|cx| release_saved_state_of_disconnected_workspaces(workspace_id, cx));
 
-    let db = cx.update(|cx| WorkspaceDb::global(cx));
     let toolchains = db.toolchains(workspace_id).await?;
     for (toolchain, worktree_path, path) in toolchains {
         project
@@ -12471,7 +12729,9 @@ async fn open_remote_project_inner(
 
     let items = window
         .update(cx, |_, window, cx| {
-            window.activate_window();
+            if open_mode != OpenMode::Add {
+                window.activate_window();
+            }
             workspace.update(cx, |workspace, cx| {
                 open_items(
                     workspace,
@@ -12494,15 +12754,7 @@ async fn open_remote_project_inner(
     }
 
     workspace.update(cx, |workspace, cx| {
-        for error in project_path_errors {
-            if error.error_code() == proto::ErrorCode::DevServerProjectPathDoesNotExist {
-                if let Some(path) = error.error_tag("path") {
-                    workspace.show_error(format!("'{path}' does not exist"), cx)
-                }
-            } else {
-                workspace.show_error(format!("{error}"), cx)
-            }
-        }
+        workspace.show_project_path_errors(project_path_errors, cx)
     });
 
     Ok((
@@ -12554,7 +12806,7 @@ pub fn join_in_room_project(
                     window_handle
                         .update(cx, |multi_workspace, _window, cx| {
                             multi_workspace
-                                .workspaces()
+                                .members()
                                 .find(|workspace| {
                                     workspace.read(cx).project().read(cx).remote_id()
                                         == Some(project_id)

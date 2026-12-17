@@ -69,8 +69,8 @@ use util::paths::PathExt as _;
 use workspace::notifications::NotifyTaskExt as _;
 use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
-    MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
-    ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
+    MultiWorkspaceEvent, NextThread, Open, OpenMode, PreviousThread, ProjectGroupKey,
+    RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
     ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
 };
 
@@ -1037,6 +1037,7 @@ impl Sidebar {
                 MultiWorkspaceEvent::ProjectGroupsChanged => {
                     this.schedule_update_entries(false, cx);
                 }
+                MultiWorkspaceEvent::MoveToNewWindowRequested(_) => {}
             },
         )
         .detach();
@@ -1504,36 +1505,14 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
-            return;
-        };
-        let path_list = project_group_key.path_list().clone();
-        let host = project_group_key.host().cloned();
-        let provisional_key = Some(project_group_key.clone());
-        let active_workspace = multi_workspace.read(cx).workspace().clone();
-        let modal_workspace = active_workspace.clone();
-
-        let task = multi_workspace.update(cx, |this, cx| {
-            this.find_or_create_workspace(
-                path_list,
-                host,
-                provisional_key,
-                |options, window, cx| connect_remote(active_workspace, options, window, cx),
-                None,
-                OpenMode::Activate,
-                None,
+        if let Some(multi_workspace) = self.multi_workspace.upgrade() {
+            recent_projects::open_project_group(
+                &multi_workspace,
+                project_group_key.clone(),
                 window,
                 cx,
-            )
-        });
-
-        cx.spawn_in(window, async move |_this, cx| {
-            let result = task.await;
-            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
-            result?;
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+            );
+        }
     }
 
     fn open_workspace_and_create_entry(
@@ -2247,7 +2226,7 @@ impl Sidebar {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
-        if !multi_workspace.read(cx).multi_workspace_enabled(cx) {
+        if !multi_workspace.read(cx).sidebar_enabled(cx) {
             return;
         }
 
@@ -3091,9 +3070,13 @@ impl Sidebar {
         let multi_workspace = self.multi_workspace.clone();
         let project_group_key = project_group_key.clone();
 
-        let show_multi_project_entries = multi_workspace
-            .read_with(cx, |mw, _| {
-                project_group_key.host().is_none() && mw.project_group_keys().len() >= 2
+        let can_move_to_new_window = multi_workspace
+            .read_with(cx, |mw, cx| {
+                let workspaces = mw
+                    .workspaces_for_project_group(&project_group_key, cx)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                mw.can_move_to_new_window(&workspaces, cx)
             })
             .unwrap_or(false);
 
@@ -3173,7 +3156,7 @@ impl Sidebar {
                         let menu = menu.end_slot_action(Box::new(menu::SecondaryConfirm));
                         let weak_menu = menu_cx.weak_entity();
 
-                        let menu = menu.when(show_multi_project_entries, |this| {
+                        let menu = menu.when(can_move_to_new_window, |this| {
                             this.entry(
                                 "Open Project in New Window",
                                 Some(Box::new(workspace::MoveProjectToNewWindow)),
@@ -3181,17 +3164,22 @@ impl Sidebar {
                                     let project_group_key = project_group_key.clone();
                                     let multi_workspace = multi_workspace.clone();
                                     move |window, cx| {
-                                        multi_workspace
-                                            .update(cx, |multi_workspace, cx| {
-                                                multi_workspace
-                                                    .open_project_group_in_new_window(
-                                                        &project_group_key,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                    .detach_and_log_err(cx);
-                                            })
-                                            .ok();
+                                        let Some(multi_workspace) = multi_workspace.upgrade()
+                                        else {
+                                            return;
+                                        };
+                                        let workspaces = multi_workspace
+                                            .read(cx)
+                                            .workspaces_for_project_group(&project_group_key, cx)
+                                            .cloned()
+                                            .collect();
+                                        recent_projects::move_to_new_window(
+                                            &multi_workspace,
+                                            workspaces,
+                                            window,
+                                            cx,
+                                        )
+                                        .detach_and_log_err(cx);
                                     }
                                 },
                             )
@@ -3939,7 +3927,7 @@ impl Sidebar {
                 match &thread.workspace {
                     ThreadEntryWorkspace::Open(workspace) => {
                         let workspace = workspace.clone();
-                        self.activate_thread(metadata, &workspace, false, window, cx);
+                        self.activate_thread(metadata, &workspace, window, cx);
                     }
                     ThreadEntryWorkspace::Closed {
                         folder_paths,
@@ -3960,7 +3948,7 @@ impl Sidebar {
             ListEntry::Terminal(terminal) => {
                 let metadata = terminal.metadata.clone();
                 let workspace = terminal.workspace.clone();
-                self.activate_terminal_entry(metadata, workspace, false, window, cx);
+                self.activate_terminal_entry(metadata, workspace, window, cx);
             }
         }
     }
@@ -4215,7 +4203,6 @@ impl Sidebar {
         &mut self,
         metadata: &ThreadMetadata,
         workspace: &Entity<Workspace>,
-        retain: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4243,9 +4230,6 @@ impl Sidebar {
 
         multi_workspace.update(cx, |multi_workspace, cx| {
             multi_workspace.activate(workspace.clone(), None, window, cx);
-            if retain {
-                multi_workspace.retain_active_workspace(cx);
-            }
         });
 
         Self::load_agent_thread_in_workspace(workspace, metadata, true, window, cx);
@@ -4299,7 +4283,6 @@ impl Sidebar {
         &mut self,
         metadata: ThreadMetadata,
         workspace: &Entity<Workspace>,
-        retain: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4313,7 +4296,7 @@ impl Sidebar {
                     .any(|candidate| candidate == workspace)
             })
         {
-            self.activate_thread_locally(&metadata, &workspace, retain, window, cx);
+            self.activate_thread_locally(&metadata, &workspace, window, cx);
             return;
         }
 
@@ -4389,7 +4372,7 @@ impl Sidebar {
 
             let workspace = result?;
             this.update_in(cx, |this, window, cx| {
-                this.activate_thread(metadata, &workspace, false, window, cx);
+                this.activate_thread(metadata, &workspace, window, cx);
             })?;
             anyhow::Ok(())
         })
@@ -4432,7 +4415,7 @@ impl Sidebar {
                 .map(|w| w.read(cx).workspace().clone());
 
             if let Some(workspace) = active_workspace {
-                self.activate_thread_locally(&metadata, &workspace, false, window, cx);
+                self.activate_thread_locally(&metadata, &workspace, window, cx);
             } else {
                 let path_list = metadata.folder_paths().clone();
                 if let Some((target_window, workspace)) =
@@ -4479,7 +4462,7 @@ impl Sidebar {
                             });
 
                         if let Some(workspace) = current_workspace {
-                            this.activate_thread_locally(&metadata, &workspace, false, window, cx);
+                            this.activate_thread_locally(&metadata, &workspace, window, cx);
                         } else if let Some((target_window, workspace)) =
                             this.find_open_workspace_for_thread(&metadata, cx)
                         {
@@ -4806,13 +4789,7 @@ impl Sidebar {
                 metadata,
                 workspace,
             } => {
-                self.activate_terminal_entry(
-                    metadata.clone(),
-                    workspace.clone(),
-                    false,
-                    window,
-                    cx,
-                );
+                self.activate_terminal_entry(metadata.clone(), workspace.clone(), window, cx);
                 true
             }
         }
@@ -4822,13 +4799,12 @@ impl Sidebar {
         &mut self,
         metadata: TerminalThreadMetadata,
         workspace: ThreadEntryWorkspace,
-        retain: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match workspace {
             ThreadEntryWorkspace::Open(workspace) => {
-                self.activate_terminal_in_workspace(&workspace, metadata, retain, window, cx);
+                self.activate_terminal_in_workspace(&workspace, metadata, window, cx);
             }
             ThreadEntryWorkspace::Closed {
                 folder_paths,
@@ -4917,7 +4893,6 @@ impl Sidebar {
         &mut self,
         workspace: &Entity<Workspace>,
         metadata: TerminalThreadMetadata,
-        retain: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4934,9 +4909,6 @@ impl Sidebar {
 
         multi_workspace.update(cx, |multi_workspace, cx| {
             multi_workspace.activate(workspace.clone(), None, window, cx);
-            if retain {
-                multi_workspace.retain_active_workspace(cx);
-            }
         });
 
         Self::load_agent_terminal_in_workspace(workspace, &metadata, true, window, cx);
@@ -4980,7 +4952,7 @@ impl Sidebar {
             remote_connection::dismiss_connection_modal(&modal_workspace, cx);
             let workspace = result?;
             this.update_in(cx, |this, window, cx| {
-                this.activate_terminal_in_workspace(&workspace, metadata, false, window, cx);
+                this.activate_terminal_in_workspace(&workspace, metadata, window, cx);
             })?;
             anyhow::Ok(())
         })
@@ -6318,7 +6290,6 @@ impl Sidebar {
                 if let Some(multi_workspace) = self.multi_workspace.upgrade() {
                     multi_workspace.update(cx, |multi_workspace, cx| {
                         multi_workspace.activate(workspace.clone(), None, window, cx);
-                        multi_workspace.retain_active_workspace(cx);
                     });
                 }
                 self.record_thread_access(&metadata.thread_id);
@@ -6354,7 +6325,7 @@ impl Sidebar {
                 workspace,
             } => {
                 self.dismiss_thread_switcher(cx);
-                self.activate_terminal_entry(metadata.clone(), workspace.clone(), true, window, cx);
+                self.activate_terminal_entry(metadata.clone(), workspace.clone(), window, cx);
             }
         }
     }
@@ -6735,7 +6706,7 @@ impl Sidebar {
                     this.selection = None;
                     match &thread_workspace {
                         ThreadEntryWorkspace::Open(workspace) => {
-                            this.activate_thread(metadata.clone(), workspace, false, window, cx);
+                            this.activate_thread(metadata.clone(), workspace, window, cx);
                         }
                         ThreadEntryWorkspace::Closed {
                             folder_paths,
@@ -6966,13 +6937,7 @@ impl Sidebar {
                 let workspace = terminal.workspace.clone();
                 move |this, _, window, cx| {
                     this.selection = None;
-                    this.activate_terminal_entry(
-                        metadata.clone(),
-                        workspace.clone(),
-                        false,
-                        window,
-                        cx,
-                    );
+                    this.activate_terminal_entry(metadata.clone(), workspace.clone(), window, cx);
                 }
             }));
 
@@ -7447,84 +7412,6 @@ impl Sidebar {
         self.active_entry = None;
     }
 
-    fn active_project_group_key(&self, cx: &App) -> Option<ProjectGroupKey> {
-        let multi_workspace = self.multi_workspace.upgrade()?;
-        let multi_workspace = multi_workspace.read(cx);
-        Some(multi_workspace.project_group_key_for_workspace(multi_workspace.workspace(), cx))
-    }
-
-    fn active_project_header_position(&self, cx: &App) -> Option<usize> {
-        let active_key = self.active_project_group_key(cx)?;
-        self.contents
-            .project_header_indices
-            .iter()
-            .position(|&entry_ix| {
-                matches!(
-                    &self.contents.entries[entry_ix],
-                    ListEntry::ProjectHeader { key, .. } if *key == active_key
-                )
-            })
-    }
-
-    fn cycle_project_impl(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
-            return;
-        };
-
-        let header_count = self.contents.project_header_indices.len();
-        if header_count == 0 {
-            return;
-        }
-
-        let current_pos = self.active_project_header_position(cx);
-
-        let next_pos = match current_pos {
-            Some(pos) => {
-                if forward {
-                    (pos + 1) % header_count
-                } else {
-                    (pos + header_count - 1) % header_count
-                }
-            }
-            None => 0,
-        };
-
-        let header_entry_ix = self.contents.project_header_indices[next_pos];
-        let Some(ListEntry::ProjectHeader { key, .. }) = self.contents.entries.get(header_entry_ix)
-        else {
-            return;
-        };
-        let key = key.clone();
-
-        // Uncollapse the target group so that threads become visible.
-        self.set_group_expanded(&key, true, cx);
-
-        if let Some(workspace) = self.multi_workspace.upgrade().and_then(|mw| {
-            mw.read(cx)
-                .workspace_for_paths(key.path_list(), key.host(), cx)
-        }) {
-            multi_workspace.update(cx, |multi_workspace, cx| {
-                multi_workspace.activate(workspace, None, window, cx);
-                multi_workspace.retain_active_workspace(cx);
-            });
-        } else {
-            self.open_workspace_for_group(&key, window, cx);
-        }
-    }
-
-    fn on_next_project(&mut self, _: &NextProject, window: &mut Window, cx: &mut Context<Self>) {
-        self.cycle_project_impl(true, window, cx);
-    }
-
-    fn on_previous_project(
-        &mut self,
-        _: &PreviousProject,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.cycle_project_impl(false, window, cx);
-    }
-
     fn cycle_thread_impl(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let thread_indices: Vec<usize> = self
             .contents
@@ -7566,7 +7453,7 @@ impl Sidebar {
                 match &thread.workspace {
                     ThreadEntryWorkspace::Open(workspace) => {
                         let workspace = workspace.clone();
-                        self.activate_thread(metadata, &workspace, true, window, cx);
+                        self.activate_thread(metadata, &workspace, window, cx);
                     }
                     ThreadEntryWorkspace::Closed {
                         folder_paths,
@@ -7587,7 +7474,7 @@ impl Sidebar {
             ListEntry::Terminal(terminal) => {
                 let metadata = terminal.metadata.clone();
                 let workspace = terminal.workspace.clone();
-                self.activate_terminal_entry(metadata, workspace, true, window, cx);
+                self.activate_terminal_entry(metadata, workspace, window, cx);
             }
             ListEntry::ProjectHeader { .. } => {}
         }
@@ -8241,10 +8128,6 @@ impl WorkspaceSidebar for Sidebar {
         self.toggle_thread_switcher_impl(select_last, window, cx);
     }
 
-    fn cycle_project(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.cycle_project_impl(forward, window, cx);
-    }
-
     fn cycle_thread(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.cycle_thread_impl(forward, window, cx);
     }
@@ -8345,8 +8228,6 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::toggle_archive))
             .on_action(cx.listener(Self::focus_sidebar_filter))
             .on_action(cx.listener(Self::on_toggle_thread_switcher))
-            .on_action(cx.listener(Self::on_next_project))
-            .on_action(cx.listener(Self::on_previous_project))
             .on_action(cx.listener(Self::on_next_thread))
             .on_action(cx.listener(Self::on_previous_thread))
             .on_action(cx.listener(|this, _: &OpenRecent, window, cx| {

@@ -33,6 +33,7 @@ use std::{
 };
 use util::{path_list::PathList, rel_path::rel_path};
 use workspace::{
+    NextProject, PreviousProject,
     dock::{DockPosition, PanelEvent, test::TestPanel},
     item::test::TestItem,
 };
@@ -664,7 +665,7 @@ async fn test_project_menu_of_a_group_with_delta_checkouts(cx: &mut TestAppConte
         .unwrap();
     let menu_handle = project_menu_handle(&sidebar, &project_group_keys[0], cx);
     let is_menu_open_after_open_worktree =
-        confirm_project_menu_row(&menu_handle, 1 + inactive_worktree_row, cx);
+        confirm_project_menu_row(&menu_handle, inactive_worktree_row, cx);
     cx.run_until_parked();
     assert_eq!(
         (
@@ -782,7 +783,7 @@ async fn test_project_menu_opens_the_worktree_picker_of_its_group(cx: &mut TestA
             .map(|picker| picker.entity_id())
     });
     let menu_handle = project_menu_handle(&sidebar, &project_group_key, cx);
-    let is_menu_open = confirm_project_menu_row(&menu_handle, 5, cx);
+    let is_menu_open = confirm_project_menu_row(&menu_handle, 4, cx);
     cx.run_until_parked();
     assert_eq!(
         (
@@ -7750,7 +7751,7 @@ async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
             .expect("session_id_a should exist in metadata store")
     });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.activate_thread(thread_metadata_a, &workspace_a, false, window, cx);
+        sidebar.activate_thread(thread_metadata_a, &workspace_a, window, cx);
     });
     cx.run_until_parked();
 
@@ -7798,7 +7799,7 @@ async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
             .expect("session_id_b should exist in metadata store")
     });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.activate_thread(thread_metadata_b, &workspace_b, false, window, cx);
+        sidebar.activate_thread(thread_metadata_b, &workspace_b, window, cx);
     });
     cx.run_until_parked();
 
@@ -14118,6 +14119,162 @@ async fn test_workspace_lifecycle_retains_projects_when_sidebar_is_closed(cx: &m
 }
 
 #[gpui::test]
+async fn test_next_and_previous_project_cycle_through_open_projects(cx: &mut TestAppContext) {
+    let (fs, project_a) =
+        init_multi_project_test(&["/project-a", "/project-b", "/project-c"], cx).await;
+    // `recent_projects` handles Next/Previous Project for every window.
+    cx.update(recent_projects::init);
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let workspace_b = add_test_project("/project-b", &fs, &multi_workspace, cx).await;
+    let workspace_c = add_test_project("/project-c", &fs, &multi_workspace, cx).await;
+
+    // Projects are listed newest first, so the order is C, B, A.
+    let assert_cycles = |scenario: &str, cx: &mut gpui::VisualTestContext| {
+        for expected in [&workspace_b, &workspace_a, &workspace_c] {
+            cx.dispatch_action(NextProject);
+            cx.run_until_parked();
+            multi_workspace.read_with(cx, |mw, _| {
+                assert_eq!(mw.workspace(), expected, "next project {scenario}");
+            });
+        }
+        for expected in [&workspace_a, &workspace_b, &workspace_c] {
+            cx.dispatch_action(PreviousProject);
+            cx.run_until_parked();
+            multi_workspace.read_with(cx, |mw, _| {
+                assert_eq!(mw.workspace(), expected, "previous project {scenario}");
+            });
+        }
+    };
+
+    assert_cycles("with the sidebar open", cx);
+
+    type_in_search(&sidebar, "project-c", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.contents.project_header_indices.len(), 1);
+    });
+    assert_cycles("while a search hides other projects", cx);
+
+    cx.update(|_, cx| {
+        project::DisableAiSettings::override_global(
+            project::DisableAiSettings { disable_ai: true },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |mw, cx| {
+        assert!(!mw.sidebar_enabled(cx));
+        assert!(!mw.sidebar_open());
+    });
+    assert_cycles("with AI disabled", cx);
+    multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 3));
+
+    // A workspace without roots is in no project group, so it comes last.
+    let project = project::Project::test(fs.clone() as Arc<dyn fs::Fs>, [], cx).await;
+    let workspace_without_roots = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project, window, cx)
+    });
+    let rootless = &workspace_without_roots;
+    for expected in [&workspace_c, &workspace_b, &workspace_a, rootless] {
+        cx.dispatch_action(NextProject);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), expected));
+    }
+    for expected in [&workspace_a, &workspace_b, &workspace_c, rootless] {
+        cx.dispatch_action(PreviousProject);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), expected));
+    }
+}
+
+#[gpui::test]
+async fn test_only_saved_projects_move_to_a_new_window(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    let app_state = cx.update(|cx| {
+        let app_state = workspace::AppState::test(cx);
+        workspace::init(app_state.clone(), cx);
+        app_state
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    let (remote_project, _headless, _opts) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        None,
+        cx,
+        server_cx,
+    )
+    .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    let local_project =
+        project::Project::test(app_state.fs.clone(), ["/project".as_ref()], cx).await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(app_state.fs.clone(), cx));
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+    let local_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let remote_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(remote_project, window, cx)
+    });
+    cx.update(|_, cx| {
+        project::DisableAiSettings::override_global(
+            project::DisableAiSettings { disable_ai: true },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let move_is_available = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.is_action_available(&workspace::MoveProjectToNewWindow, cx))
+    };
+
+    // A project that was never saved has nothing to reopen it from.
+    assert!(!move_is_available(cx));
+    let window_count = cx.update(|_, cx| cx.windows().len());
+    cx.dispatch_action(workspace::MoveProjectToNewWindow);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), window_count);
+    multi_workspace.read_with(cx, |mw, _| {
+        assert_eq!(mw.workspace(), &remote_workspace);
+        assert_eq!(mw.workspaces().count(), 2);
+    });
+
+    // A saved remote project reopens on its host.
+    remote_workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+    multi_workspace.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(move_is_available(cx));
+
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(local_workspace.clone(), None, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!move_is_available(cx));
+    local_workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+    multi_workspace.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(move_is_available(cx));
+}
+
+#[gpui::test]
 async fn test_workspaces_remain_retained_after_sidebar_closes(cx: &mut TestAppContext) {
     let (fs, project_a) = init_multi_project_test(
         &["/project-a", "/project-b", "/project-c", "/project-d"],
@@ -14980,7 +15137,6 @@ async fn test_delta_checkout_groups_with_its_source(cx: &mut TestAppContext) {
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(source_project, window, cx));
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
-        multi_workspace.retain_active_workspace(cx);
         multi_workspace.test_add_workspace(first_project, window, cx);
         multi_workspace.test_add_workspace(second_project, window, cx);
     });
@@ -18204,6 +18360,15 @@ async fn test_cmd_click_project_header_returns_to_last_active_linked_worktree_wo
         "cmd-click must not fall back to the main-paths workspace when a \
          linked-worktree workspace was the last-active one for the group"
     );
+
+    // Cycling projects steps through every workspace of each group, so the
+    // main checkout is reachable too.
+    cx.update(|_, cx| recent_projects::init(cx));
+    for expected in [&workspace_b, &main_workspace_a, &worktree_workspace_a] {
+        cx.dispatch_action(NextProject);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), expected));
+    }
 }
 
 #[test]

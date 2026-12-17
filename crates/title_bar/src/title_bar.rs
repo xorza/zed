@@ -831,9 +831,7 @@ impl TitleBar {
             .multi_workspace
             .as_ref()
             .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).sidebar_open())
-            .unwrap_or(false)
-            && PlatformTitleBar::is_multi_workspace_enabled(cx);
+            .is_some_and(|mw| mw.read(cx).sidebar_render_state(cx).open);
 
         let is_threads_list_view_active = self
             .multi_workspace
@@ -853,18 +851,18 @@ impl TitleBar {
             .map(|w| w.read(cx).focus_handle(cx))
             .unwrap_or_else(|| cx.focus_handle());
 
-        let window_project_groups: Vec<_> = self
-            .multi_workspace
-            .as_ref()
-            .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).project_group_keys())
-            .unwrap_or_default();
+        let multi_workspace = self.multi_workspace.clone();
 
         PopoverMenu::new("recent-projects-menu")
             .menu(move |window, cx| {
+                let window_projects = multi_workspace
+                    .as_ref()
+                    .and_then(|multi_workspace| multi_workspace.upgrade())
+                    .map(|multi_workspace| multi_workspace.read(cx).navigation(cx))
+                    .unwrap_or_default();
                 Some(recent_projects::RecentProjects::popover(
                     workspace.clone(),
-                    window_project_groups.clone(),
+                    window_projects,
                     None,
                     focus_handle.clone(),
                     window,
@@ -905,18 +903,18 @@ impl TitleBar {
             .map(|w| w.read(cx).focus_handle(cx))
             .unwrap_or_else(|| cx.focus_handle());
 
-        let window_project_groups: Vec<_> = self
-            .multi_workspace
-            .as_ref()
-            .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).project_group_keys())
-            .unwrap_or_default();
+        let multi_workspace = self.multi_workspace.clone();
 
         PopoverMenu::new("sidebar-title-recent-projects-menu")
             .menu(move |window, cx| {
+                let window_projects = multi_workspace
+                    .as_ref()
+                    .and_then(|multi_workspace| multi_workspace.upgrade())
+                    .map(|multi_workspace| multi_workspace.read(cx).navigation(cx))
+                    .unwrap_or_default();
                 Some(recent_projects::RecentProjects::popover(
                     workspace.clone(),
-                    window_project_groups.clone(),
+                    window_projects,
                     None,
                     focus_handle.clone(),
                     window,

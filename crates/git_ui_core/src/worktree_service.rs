@@ -1370,12 +1370,10 @@ async fn open_worktree_workspace(
         .ok();
 
     window_handle.update(cx, |multi_workspace, window, cx| {
+        // The open placed it in the background; a background open leaves the
+        // user where they are.
         if activate {
             multi_workspace.activate(new_workspace.clone(), source_for_transfer, window, cx);
-        } else {
-            // Background open: register the new workspace as a retained tab
-            // but leave the user where they are.
-            multi_workspace.add(new_workspace.clone(), window, cx);
         }
 
         if is_creating_new_worktree {
@@ -1537,7 +1535,6 @@ mod tests {
 
         let spawned_task_labels = Arc::new(Mutex::new(Vec::new()));
         multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.retain_active_workspace(cx);
             let active_workspace = multi_workspace.workspace().clone();
             install_counting_provider_and_worktree_hook(
                 &active_workspace,
@@ -1678,9 +1675,6 @@ mod tests {
 
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.retain_active_workspace(cx);
-        });
 
         // Create a linked worktree from the trusted main worktree
         let main_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -1758,9 +1752,6 @@ mod tests {
                 .await;
             let (multi_workspace, window_cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
-            });
-            multi_workspace.update(window_cx, |multi_workspace, cx| {
-                multi_workspace.retain_active_workspace(cx);
             });
             let main_workspace = multi_workspace.read_with(window_cx, |multi_workspace, _| {
                 multi_workspace.workspace().clone()

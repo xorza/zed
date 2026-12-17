@@ -17,7 +17,7 @@ mod wsl_picker;
 
 use remote::RemoteConnectionOptions;
 pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
-pub use remote_connections::{navigate_to_positions, open_remote_project};
+pub use remote_connections::{RemoteOpenOutcome, navigate_to_positions, open_remote_project};
 
 use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{
@@ -48,8 +48,9 @@ use util::{
     paths::{PathExt, PathStyle},
 };
 use workspace::{
-    HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, RecentWorkspace,
-    SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
+    HistoryManager, ModalView, MultiWorkspace, MultiWorkspaceEvent, NextProject, OpenMode,
+    OpenOptions, OpenVisible, PreviousProject, RecentWorkspace, RemovalIntent,
+    SerializedWorkspaceLocation, WindowProject, Workspace, WorkspaceDb, WorkspaceId,
     notifications::DetachAndPromptErr, with_active_or_new_workspace,
 };
 use zed_actions::{OpenDevContainer, OpenRecent, OpenRemote};
@@ -80,13 +81,12 @@ enum ProjectPickerEntry {
         index: usize,
         positions: Vec<usize>,
     },
-    /// A project group from the current window's "This Window" section.
+    /// A row of the current window's "This Window" section.
     ///
-    /// These entries come from `RecentProjectsDelegate::window_project_groups`, not from the
-    /// recent-project database. Empty queries list every project group known to the current
-    /// window; non-empty queries list matching project groups. Confirming one activates or loads
-    /// that project group in the current window, while secondary confirm can move local project
-    /// groups to a new window when multiple groups are available.
+    /// The match's `candidate_id` indexes into `RecentProjectsDelegate::window_projects`, the
+    /// window's navigation: a workspace of the window, or a project group not opened yet.
+    /// Confirming one shows it in the current window, while secondary confirm moves it to a new
+    /// window when the current one keeps another project.
     ProjectGroup(StringMatch),
     /// A workspace from the recent-project database's "Recent Projects" section.
     ///
@@ -206,6 +206,29 @@ pub(crate) fn default_open_in_new_window(cx: &App) -> bool {
 }
 
 pub fn init(cx: &mut App) {
+    cx.on_action(|_: &NextProject, cx| cycle_project(true, cx));
+    cx.on_action(|_: &PreviousProject, cx| cycle_project(false, cx));
+    cx.observe_new(|_: &mut MultiWorkspace, window, cx| {
+        let Some(window) = window else {
+            return;
+        };
+        cx.subscribe_in(
+            &cx.entity(),
+            window,
+            |_, multi_workspace, event: &MultiWorkspaceEvent, window, cx| {
+                if let MultiWorkspaceEvent::MoveToNewWindowRequested(workspace) = event {
+                    let multi_workspace = multi_workspace.clone();
+                    let workspace = workspace.clone();
+                    window.defer(cx, move |window, cx| {
+                        move_to_new_window(&multi_workspace, vec![workspace], window, cx)
+                            .detach_and_log_err(cx);
+                    });
+                }
+            },
+        )
+        .detach();
+    })
+    .detach();
     #[cfg(target_os = "windows")]
     cx.on_action(|open_wsl: &zed_actions::wsl_actions::OpenFolderInWsl, cx| {
         let create_new_window = open_wsl
@@ -353,8 +376,7 @@ pub fn init(cx: &mut App) {
                 cx.defer(move |cx| {
                     multi_workspace
                         .update(cx, |multi_workspace, window, cx| {
-                            let window_project_groups: Vec<ProjectGroupKey> =
-                                multi_workspace.project_group_keys();
+                            let window_projects = multi_workspace.navigation(cx);
 
                             let workspace = multi_workspace.workspace().clone();
                             workspace.update(cx, |workspace, cx| {
@@ -365,7 +387,7 @@ pub fn init(cx: &mut App) {
                                     RecentProjects::open(
                                         workspace,
                                         create_new_window,
-                                        window_project_groups,
+                                        window_projects,
                                         window,
                                         focus_handle,
                                         cx,
@@ -632,7 +654,7 @@ impl RecentProjects {
     pub fn open(
         workspace: &mut Workspace,
         create_new_window: Option<bool>,
-        window_project_groups: Vec<ProjectGroupKey>,
+        window_projects: Vec<WindowProject>,
         window: &mut Window,
         focus_handle: FocusHandle,
         cx: &mut Context<Workspace>,
@@ -649,7 +671,7 @@ impl RecentProjects {
                 create_new_window,
                 focus_handle,
                 open_folders,
-                window_project_groups,
+                window_projects,
                 ProjectPickerStyle::Modal,
             );
 
@@ -659,7 +681,7 @@ impl RecentProjects {
 
     pub fn popover(
         workspace: WeakEntity<Workspace>,
-        window_project_groups: Vec<ProjectGroupKey>,
+        window_projects: Vec<WindowProject>,
         create_new_window: Option<bool>,
         focus_handle: FocusHandle,
         window: &mut Window,
@@ -684,7 +706,7 @@ impl RecentProjects {
                 create_new_window,
                 focus_handle,
                 open_folders,
-                window_project_groups,
+                window_projects,
                 ProjectPickerStyle::Popover,
             );
             let list = Self::new(delegate, fs, 20., window, cx);
@@ -730,13 +752,13 @@ impl RecentProjects {
                     }
                 }
                 Some(ProjectPickerEntry::ProjectGroup(hit)) => {
-                    if let Some(key) = picker
+                    if let Some(entry) = picker
                         .delegate
-                        .window_project_groups
+                        .window_projects
                         .get(hit.candidate_id)
                         .cloned()
                     {
-                        picker.delegate.remove_project_group(key, window, cx);
+                        picker.delegate.remove_window_project(entry, window, cx);
                         let query = picker.query(cx);
                         picker.update_matches(query, window, cx);
                     }
@@ -763,7 +785,8 @@ impl RecentProjects {
             {
                 if let Some(workspace) = picker.delegate.workspaces.get(hit.candidate_id) {
                     if matches!(workspace.location, SerializedWorkspaceLocation::Local) {
-                        let paths_to_add = workspace.paths.paths().to_vec();
+                        let paths_to_add =
+                            workspace.paths.ordered_paths().cloned().collect::<Vec<_>>();
                         picker
                             .delegate
                             .add_paths_to_project(paths_to_add, window, cx);
@@ -796,7 +819,7 @@ impl Render for RecentProjects {
 pub struct RecentProjectsDelegate {
     workspace: WeakEntity<Workspace>,
     open_folders: Vec<OpenFolderEntry>,
-    window_project_groups: Vec<ProjectGroupKey>,
+    window_projects: Vec<WindowProject>,
     workspaces: Vec<RecentWorkspace>,
     filtered_entries: Vec<ProjectPickerEntry>,
     selected_index: usize,
@@ -814,14 +837,14 @@ impl RecentProjectsDelegate {
         create_new_window: bool,
         focus_handle: FocusHandle,
         open_folders: Vec<OpenFolderEntry>,
-        window_project_groups: Vec<ProjectGroupKey>,
+        window_projects: Vec<WindowProject>,
         style: ProjectPickerStyle,
     ) -> Self {
         let render_paths = style == ProjectPickerStyle::Modal;
         Self {
             workspace,
             open_folders,
-            window_project_groups,
+            window_projects,
             workspaces: Vec::new(),
             filtered_entries: Vec::new(),
             selected_index: 0,
@@ -838,13 +861,13 @@ impl RecentProjectsDelegate {
         self.workspaces = workspaces;
     }
 
-    fn filtered_entries_include_remote_project(&self) -> bool {
+    fn filtered_entries_include_remote_project(&self, cx: &App) -> bool {
         self.filtered_entries
             .iter()
-            .any(|entry| self.entry_is_remote_project(entry))
+            .any(|entry| self.entry_is_remote_project(entry, cx))
     }
 
-    fn entry_is_remote_project(&self, entry: &ProjectPickerEntry) -> bool {
+    fn entry_is_remote_project(&self, entry: &ProjectPickerEntry, cx: &App) -> bool {
         match entry {
             ProjectPickerEntry::Header(_) => false,
             ProjectPickerEntry::OpenFolder { index, .. } => self
@@ -852,9 +875,9 @@ impl RecentProjectsDelegate {
                 .get(*index)
                 .is_some_and(|folder| folder.connection_options.is_some()),
             ProjectPickerEntry::ProjectGroup(hit) => self
-                .window_project_groups
+                .window_projects
                 .get(hit.candidate_id)
-                .is_some_and(|key| key.host().is_some()),
+                .is_some_and(|entry| entry.project_group_key(cx).host().is_some()),
             ProjectPickerEntry::RecentProject(hit) => self
                 .workspaces
                 .get(hit.candidate_id)
@@ -931,12 +954,12 @@ impl PickerDelegate for RecentProjectsDelegate {
         };
 
         let project_group_candidates: Vec<_> = self
-            .window_project_groups
+            .window_projects
             .iter()
             .enumerate()
-            .map(|(id, key)| {
-                let combined_string = key
-                    .path_list()
+            .map(|(id, entry)| {
+                let combined_string = entry
+                    .paths(cx)
                     .ordered_paths()
                     .map(|path| path.compact().to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
@@ -999,7 +1022,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             entries.push(ProjectPickerEntry::Header("This Window".into()));
 
             if is_empty_query {
-                for id in 0..self.window_project_groups.len() {
+                for id in 0..self.window_projects.len() {
                     entries.push(ProjectPickerEntry::ProjectGroup(StringMatch {
                         candidate_id: id,
                         score: 0.0,
@@ -1072,66 +1095,29 @@ impl PickerDelegate for RecentProjectsDelegate {
                 cx.emit(DismissEvent);
             }
             Some(ProjectPickerEntry::ProjectGroup(selected_match)) => {
-                let Some(key) = self.window_project_groups.get(selected_match.candidate_id) else {
+                let Some(entry) = self
+                    .window_projects
+                    .get(selected_match.candidate_id)
+                    .cloned()
+                else {
                     return;
                 };
-
-                if secondary && key.host().is_none() && self.window_project_groups.len() >= 2 {
-                    move_project_group_to_new_window(key, window, cx);
+                if secondary && can_move_window_project_to_new_window(&entry, window, cx) {
+                    move_window_project_to_new_window(&entry, window, cx);
                     cx.emit(DismissEvent);
                     return;
                 }
 
-                let key = key.clone();
-                if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-                    cx.defer(move |cx| {
-                        // Try to activate an existing workspace for this project group
-                        // first, so we preserve the actual worktree paths (which may
-                        // differ from the main git worktree paths stored in the key).
-                        if let Some(workspace) = handle
-                            .update(cx, |multi_workspace, _window, cx| {
-                                multi_workspace.last_active_workspace_for_group(&key, cx)
-                            })
-                            .log_err()
-                            .flatten()
-                        {
-                            handle
-                                .update(cx, |multi_workspace, window, cx| {
-                                    multi_workspace.activate(workspace, None, window, cx);
-                                })
-                                .log_err();
-                        } else {
-                            let path_list = key.path_list().clone();
-                            let host = key.host().cloned();
-                            if let Some(task) = handle
-                                .update(cx, |multi_workspace, window, cx| {
-                                    let modal_workspace = multi_workspace.workspace().clone();
-                                    multi_workspace.find_or_create_workspace(
-                                        path_list,
-                                        host,
-                                        Some(key.clone()),
-                                        move |options, window, cx| {
-                                            connect_with_modal(
-                                                &modal_workspace,
-                                                options,
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                        None,
-                                        OpenMode::Activate,
-                                        None,
-                                        window,
-                                        cx,
-                                    )
-                                })
-                                .log_err()
-                            {
-                                task.detach_and_log_err(cx);
+                let handle = window.window_handle();
+                cx.defer(move |cx| {
+                    handle
+                        .update(cx, |root, window, cx| {
+                            if let Ok(multi_workspace) = root.downcast::<MultiWorkspace>() {
+                                open_window_project(&multi_workspace, entry, window, cx);
                             }
-                        }
-                    });
-                }
+                        })
+                        .log_err();
+                });
                 cx.emit(DismissEvent);
             }
             Some(ProjectPickerEntry::RecentProject(selected_match)) => {
@@ -1207,7 +1193,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .into_any_element();
 
                 let icon = icon_for_remote_connection(folder.connection_options.as_ref());
-                let show_icon = self.filtered_entries_include_remote_project();
+                let show_icon = self.filtered_entries_include_remote_project(cx);
 
                 let tooltip_path: SharedString = path.to_string_lossy().to_string().into();
                 let tooltip_branch = branch.clone();
@@ -1280,16 +1266,17 @@ impl PickerDelegate for RecentProjectsDelegate {
                 )
             }
             ProjectPickerEntry::ProjectGroup(hit) => {
-                let key = self.window_project_groups.get(hit.candidate_id)?;
-                let is_active = self.is_active_project_group(key, cx);
-                let paths = key.path_list();
+                let entry = self.window_projects.get(hit.candidate_id)?;
+                let key = &entry.project_group_key(cx);
+                let is_active = self.is_active_window_project(entry);
+                let paths = &entry.paths(cx);
                 let ordered_paths: Vec<_> = paths
                     .ordered_paths()
                     .map(|p| p.compact().to_string_lossy().to_string())
                     .collect();
                 let tooltip_path: SharedString = ordered_paths.join("\n").into();
                 let icon = icon_for_project_group(key);
-                let show_icon = self.filtered_entries_include_remote_project();
+                let show_icon = self.filtered_entries_include_remote_project(cx);
                 let path_style = self.path_style_for_project_group(key, window, cx);
 
                 let mut path_start_offset = 0;
@@ -1308,19 +1295,28 @@ impl PickerDelegate for RecentProjectsDelegate {
                     })
                     .unzip();
 
+                let match_label = if paths.is_empty() {
+                    HighlightedMatch {
+                        text: key.display_name(&Default::default()).to_string(),
+                        highlight_positions: Vec::new(),
+                        color: Color::Default,
+                    }
+                } else {
+                    HighlightedMatch::join(match_labels.into_iter(), ", ")
+                };
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix: None,
-                    match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
+                    match_label,
                     paths: path_highlights,
                     active: is_active,
                 };
 
-                let project_group_key = key.clone();
-                let is_local = key.host().is_none();
-                let has_multiple_groups = self.window_project_groups.len() >= 2;
+                let window_entry = entry.clone();
+                let can_move_to_new_window =
+                    can_move_window_project_to_new_window(entry, window, cx);
                 let secondary_actions = h_flex()
                     .gap_0p5()
-                    .when(is_local && has_multiple_groups, |this| {
+                    .when(can_move_to_new_window, |this| {
                         this.child(
                             IconButton::new("move_to_new_window", IconName::ArrowUpRight)
                                 .icon_size(IconSize::Small)
@@ -1336,12 +1332,12 @@ impl PickerDelegate for RecentProjectsDelegate {
                                     }
                                 })
                                 .on_click({
-                                    let project_group_key = project_group_key.clone();
+                                    let window_entry = window_entry.clone();
                                     cx.listener(move |_picker, _, window, cx| {
                                         cx.stop_propagation();
                                         window.prevent_default();
-                                        move_project_group_to_new_window(
-                                            &project_group_key,
+                                        move_window_project_to_new_window(
+                                            &window_entry,
                                             window,
                                             cx,
                                         );
@@ -1368,8 +1364,8 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 cx.listener(move |picker, _, window, cx| {
                                     cx.stop_propagation();
                                     window.prevent_default();
-                                    picker.delegate.remove_project_group(
-                                        project_group_key.clone(),
+                                    picker.delegate.remove_window_project(
+                                        window_entry.clone(),
                                         window,
                                         cx,
                                     );
@@ -1415,7 +1411,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let raw_paths = &workspace.paths;
                 let identity_paths = &workspace.identity_paths;
                 let is_local = matches!(location, SerializedWorkspaceLocation::Local);
-                let paths_to_add = raw_paths.paths().to_vec();
+                let paths_to_add = raw_paths.ordered_paths().cloned().collect::<Vec<_>>();
                 let ordered_paths: Vec<_> = identity_paths
                     .ordered_paths()
                     .map(|p| p.compact().to_string_lossy().to_string())
@@ -1563,7 +1559,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     SerializedWorkspaceLocation::Local => None,
                     SerializedWorkspaceLocation::Remote(options) => Some(options),
                 });
-                let show_icon = self.filtered_entries_include_remote_project();
+                let show_icon = self.filtered_entries_include_remote_project(cx);
 
                 Some(
                     ListItem::new(ix)
@@ -1604,7 +1600,11 @@ impl PickerDelegate for RecentProjectsDelegate {
         }
     }
 
-    fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+    fn render_footer(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
         let focus_handle = self.focus_handle.clone();
         let popover_style = matches!(self.style, ProjectPickerStyle::Popover);
 
@@ -1614,13 +1614,10 @@ impl PickerDelegate for RecentProjectsDelegate {
         );
 
         let show_move_to_new_window = match self.filtered_entries.get(self.selected_index) {
-            Some(ProjectPickerEntry::ProjectGroup(hit)) => {
-                self.window_project_groups.len() >= 2
-                    && self
-                        .window_project_groups
-                        .get(hit.candidate_id)
-                        .is_some_and(|key| key.host().is_none())
-            }
+            Some(ProjectPickerEntry::ProjectGroup(hit)) => self
+                .window_projects
+                .get(hit.candidate_id)
+                .is_some_and(|entry| can_move_window_project_to_new_window(entry, window, cx)),
             _ => false,
         };
 
@@ -1699,9 +1696,9 @@ impl PickerDelegate for RecentProjectsDelegate {
 
         let is_current_workspace_entry =
             if let Some(ProjectPickerEntry::ProjectGroup(hit)) = selected_entry {
-                self.window_project_groups
+                self.window_projects
                     .get(hit.candidate_id)
-                    .is_some_and(|key| self.is_active_project_group(key, cx))
+                    .is_some_and(|entry| self.is_active_window_project(entry))
             } else {
                 false
             };
@@ -1761,9 +1758,12 @@ impl PickerDelegate for RecentProjectsDelegate {
                     if is_already_open_entry {
                         this.when(show_move_to_new_window, |this| {
                             this.child({
-                                let window_project_groups = self.window_project_groups.clone();
-                                let selected_index = self.selected_index;
-                                let filtered_entries = self.filtered_entries.clone();
+                                let project = match self.filtered_entries.get(self.selected_index) {
+                                    Some(ProjectPickerEntry::ProjectGroup(hit)) => {
+                                        self.window_projects.get(hit.candidate_id).cloned()
+                                    }
+                                    _ => None,
+                                };
                                 Button::new("move_to_new_window", "New Window")
                                     .key_binding(KeyBinding::for_action_in(
                                         &menu::SecondaryConfirm,
@@ -1771,14 +1771,8 @@ impl PickerDelegate for RecentProjectsDelegate {
                                         cx,
                                     ))
                                     .on_click(move |_, window, cx| {
-                                        let key = match filtered_entries.get(selected_index) {
-                                            Some(ProjectPickerEntry::ProjectGroup(hit)) => {
-                                                window_project_groups.get(hit.candidate_id).cloned()
-                                            }
-                                            _ => None,
-                                        };
-                                        if let Some(key) = key {
-                                            move_project_group_to_new_window(&key, window, cx);
+                                        if let Some(project) = &project {
+                                            move_window_project_to_new_window(project, window, cx);
                                         }
                                     })
                             })
@@ -2001,19 +1995,188 @@ pub(crate) fn highlights_for_path(
     )
 }
 
-fn move_project_group_to_new_window(key: &ProjectGroupKey, window: &mut Window, cx: &mut App) {
-    if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-        let key = key.clone();
-        cx.defer(move |cx| {
-            handle
-                .update(cx, |multi_workspace, window, cx| {
-                    multi_workspace
-                        .open_project_group_in_new_window(&key, window, cx)
-                        .detach_and_log_err(cx);
-                })
-                .log_err();
-        });
+/// Moves workspaces of the window to a new window, reopening each as it is
+/// saved there, the most recently shown one in front.
+pub fn move_to_new_window(
+    multi_workspace: &Entity<MultiWorkspace>,
+    workspaces: Vec<Entity<Workspace>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Task<anyhow::Result<()>> {
+    let app_state = multi_workspace
+        .read(cx)
+        .workspace()
+        .read(cx)
+        .app_state()
+        .clone();
+    let taken = multi_workspace.update(cx, |multi_workspace, cx| {
+        multi_workspace.take_for_new_window(workspaces, window, cx)
+    });
+    cx.spawn(async move |cx| {
+        let mut new_window = None;
+        for saved in taken.await? {
+            let opened = match &saved.location {
+                SerializedWorkspaceLocation::Local => cx
+                    .update(|cx| {
+                        workspace::open_saved_workspace(
+                            &saved,
+                            app_state.clone(),
+                            new_window,
+                            false,
+                            cx,
+                        )
+                    })
+                    .await
+                    .map(RemoteOpenOutcome::Opened),
+                SerializedWorkspaceLocation::Remote(connection_options) => {
+                    open_remote_project(
+                        connection_options.clone(),
+                        saved.paths.ordered_paths().cloned().collect(),
+                        app_state.clone(),
+                        OpenOptions {
+                            requesting_window: new_window,
+                            open_mode: OpenMode::Add,
+                            workspace_matching: workspace::WorkspaceMatching::None,
+                            ..OpenOptions::default()
+                        },
+                        cx,
+                    )
+                    .await
+                }
+            };
+            // The projects have left their window, so the rest still reopen.
+            match opened.log_err() {
+                Some(RemoteOpenOutcome::Opened(window)) => new_window = Some(window),
+                Some(RemoteOpenOutcome::Cancelled(window)) if new_window.is_none() => {
+                    window
+                        .update(cx, |_, window, _| window.remove_window())
+                        .log_err();
+                }
+                Some(RemoteOpenOutcome::Cancelled(_) | RemoteOpenOutcome::Failed) | None => {}
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The workspaces a row of "This Window" moves to a new window: none for a
+/// project group that is not open.
+fn window_project_workspaces(project: &WindowProject) -> Vec<Entity<Workspace>> {
+    match project {
+        WindowProject::Workspace(workspace) => vec![workspace.clone()],
+        WindowProject::Unopened(_) => Vec::new(),
     }
+}
+
+fn can_move_window_project_to_new_window(
+    project: &WindowProject,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    window
+        .root::<MultiWorkspace>()
+        .flatten()
+        .is_some_and(|multi_workspace| {
+            multi_workspace
+                .read(cx)
+                .can_move_to_new_window(&window_project_workspaces(project), cx)
+        })
+}
+
+fn move_window_project_to_new_window(project: &WindowProject, window: &mut Window, cx: &mut App) {
+    let workspaces = window_project_workspaces(project);
+    let handle = window.window_handle();
+    cx.defer(move |cx| {
+        handle
+            .update(cx, |root, window, cx| {
+                if let Ok(multi_workspace) = root.downcast::<MultiWorkspace>() {
+                    move_to_new_window(&multi_workspace, workspaces, window, cx)
+                        .detach_and_log_err(cx);
+                }
+            })
+            .log_err();
+    });
+}
+
+/// Shows the next entry of the active window's navigation, or the previous one
+/// when not `forward`, opening it if it is a project group with no workspace yet.
+fn cycle_project(forward: bool, cx: &mut App) {
+    let Some(window) = cx.active_window() else {
+        return;
+    };
+    // The window is busy dispatching the action.
+    cx.defer(move |cx| {
+        window
+            .update(cx, |root, window, cx| {
+                let Ok(multi_workspace) = root.downcast::<MultiWorkspace>() else {
+                    return;
+                };
+                let Some(entry) = multi_workspace.read(cx).navigation_neighbor(forward, cx) else {
+                    return;
+                };
+                let key = entry.project_group_key(cx);
+                multi_workspace.update(cx, |multi_workspace, cx| {
+                    // The sidebar shows the threads of the project it moves to.
+                    if let Some(group) = multi_workspace.group_state_by_key_mut(&key) {
+                        group.expanded = true;
+                    }
+                    multi_workspace.serialize(cx);
+                });
+                open_window_project(&multi_workspace, entry, window, cx);
+            })
+            .log_err();
+    });
+}
+
+/// Shows the workspace that a navigation entry names, or opens the project
+/// group it names.
+fn open_window_project(
+    multi_workspace: &Entity<MultiWorkspace>,
+    entry: WindowProject,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match entry {
+        WindowProject::Workspace(workspace) => {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.activate(workspace, None, window, cx);
+            });
+        }
+        WindowProject::Unopened(key) => open_project_group(multi_workspace, key, window, cx),
+    }
+}
+
+/// Opens a workspace in the window for one of its project groups, connecting
+/// to the group's host first when it is remote.
+pub fn open_project_group(
+    multi_workspace: &Entity<MultiWorkspace>,
+    key: ProjectGroupKey,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        let modal_workspace = multi_workspace.workspace().clone();
+        let task = multi_workspace.find_or_create_workspace(
+            key.path_list().clone(),
+            key.host().cloned(),
+            Some(key),
+            {
+                let modal_workspace = modal_workspace.clone();
+                move |options, window, cx| connect_with_modal(&modal_workspace, options, window, cx)
+            },
+            None,
+            OpenMode::Activate,
+            None,
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            let result = task.await;
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            result.map(drop)
+        })
+        .detach_and_log_err(cx);
+    });
 }
 
 fn open_local_project(
@@ -2075,18 +2238,16 @@ impl RecentProjectsDelegate {
             }
             match candidate_workspace_location {
                 SerializedWorkspaceLocation::Local => {
-                    let paths = candidate_workspace_paths.paths().to_vec();
+                    let paths = candidate_workspace_paths
+                        .ordered_paths()
+                        .cloned()
+                        .collect::<Vec<_>>();
                     if replace_current_window {
                         if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
                             cx.defer(move |cx| {
                                 if let Some(task) = handle
                                     .update(cx, |multi_workspace, window, cx| {
-                                        multi_workspace.open_project(
-                                            paths,
-                                            OpenMode::Activate,
-                                            window,
-                                            cx,
-                                        )
+                                        multi_workspace.open_project(paths, window, cx)
                                     })
                                     .log_err()
                                 {
@@ -2121,7 +2282,10 @@ impl RecentProjectsDelegate {
                         RemoteSettings::get_global(cx)
                             .fill_connection_options_from_settings(connection);
                     };
-                    let paths = candidate_workspace_paths.paths().to_vec();
+                    let paths = candidate_workspace_paths
+                        .ordered_paths()
+                        .cloned()
+                        .collect::<Vec<_>>();
                     cx.spawn_in(window, async move |_, cx| {
                         open_remote_project(connection.clone(), paths, app_state, open_options, cx)
                             .await
@@ -2297,7 +2461,6 @@ impl RecentProjectsDelegate {
             return;
         };
 
-        let old_key = workspace.read(cx).project_group_key(cx);
         workspace.update(cx, |workspace, cx| {
             let project = workspace.project().clone();
             project.update(cx, |project, cx| {
@@ -2305,41 +2468,36 @@ impl RecentProjectsDelegate {
             });
         });
 
-        let new_key = workspace.read(cx).project_group_key(cx);
-        if let Some(entry) = picker
-            .delegate
-            .window_project_groups
-            .iter_mut()
-            .find(|key| **key == old_key)
-        {
-            *entry = new_key;
-        }
-
         picker.delegate.open_folders = get_open_folders(workspace.read(cx), cx);
         let query = picker.query(cx);
         picker.update_matches(query, window, cx);
     }
 
-    fn remove_project_group(
+    /// Closes the workspace a row of "This Window" shows, or forgets the
+    /// unopened project group it shows.
+    fn remove_window_project(
         &mut self,
-        key: ProjectGroupKey,
+        entry: WindowProject,
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
         if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-            let key_for_remove = key.clone();
+            let entry = entry.clone();
             cx.defer(move |cx| {
                 handle
-                    .update(cx, |multi_workspace, window, cx| {
-                        multi_workspace
-                            .remove_project_group(&key_for_remove, window, cx)
-                            .detach_and_log_err(cx);
+                    .update(cx, |multi_workspace, window, cx| match entry {
+                        WindowProject::Workspace(workspace) => multi_workspace
+                            .remove([workspace], RemovalIntent::CloseProject, window, cx)
+                            .detach_and_log_err(cx),
+                        WindowProject::Unopened(key) => multi_workspace
+                            .remove_project_group(&key, window, cx)
+                            .detach_and_log_err(cx),
                     })
                     .log_err();
             });
         }
 
-        self.window_project_groups.retain(|k| k != &key);
+        self.window_projects.retain(|other| *other != entry);
     }
 
     fn is_current_workspace(
@@ -2391,17 +2549,18 @@ impl RecentProjectsDelegate {
             .unwrap_or_else(PathStyle::local)
     }
 
-    fn is_active_project_group(&self, key: &ProjectGroupKey, cx: &App) -> bool {
-        if let Some(workspace) = self.workspace.upgrade() {
-            return workspace.read(cx).project_group_key(cx) == *key;
+    fn is_active_window_project(&self, entry: &WindowProject) -> bool {
+        match entry {
+            WindowProject::Workspace(workspace) => self.workspace == workspace.downgrade(),
+            WindowProject::Unopened(_) => false,
         }
-        false
     }
 
-    fn is_in_current_window_groups(&self, workspace: &RecentWorkspace) -> bool {
-        self.window_project_groups
+    fn is_in_current_window_groups(&self, workspace: &RecentWorkspace, cx: &App) -> bool {
+        let key = workspace.project_group_key();
+        self.window_projects
             .iter()
-            .any(|key| key.matches_identity(&workspace.project_group_key()))
+            .any(|entry| entry.project_group_key(cx).matches_identity(&key))
     }
 
     fn is_open_folder(&self, workspace: &RecentWorkspace) -> bool {
@@ -2437,7 +2596,7 @@ impl RecentProjectsDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> bool {
         !self.is_current_workspace(workspace.workspace_id, cx)
-            && !self.is_in_current_window_groups(workspace)
+            && !self.is_in_current_window_groups(workspace, cx)
             && !self.is_open_folder(workspace)
     }
 }
@@ -2453,6 +2612,7 @@ mod tests {
     use workspace::{AppState, OpenPathPromptResult, PathList, open_paths};
 
     use super::*;
+    use workspace::MoveProjectToNewWindow;
 
     // Test picker for the empty query:
     //
@@ -2531,7 +2691,10 @@ mod tests {
                 false,
                 cx.focus_handle(),
                 vec![open_folder(0), open_folder(1)],
-                vec![project_group(0), project_group(1)],
+                vec![
+                    WindowProject::Unopened(project_group(0)),
+                    WindowProject::Unopened(project_group(1)),
+                ],
                 ProjectPickerStyle::Modal,
             );
             delegate.set_workspaces(recent_workspaces());
@@ -2632,7 +2795,10 @@ mod tests {
             false,
             cx.update(|cx| cx.focus_handle()),
             Vec::new(),
-            vec![project_group(0), remote_project_group(1)],
+            vec![
+                WindowProject::Unopened(project_group(0)),
+                WindowProject::Unopened(remote_project_group(1)),
+            ],
             ProjectPickerStyle::Modal,
         );
         delegate.filtered_entries = vec![
@@ -2650,17 +2816,19 @@ mod tests {
             }),
         ];
 
-        assert!(!delegate.entry_is_remote_project(&delegate.filtered_entries[0]));
-        assert!(delegate.entry_is_remote_project(&delegate.filtered_entries[1]));
-        assert!(delegate.filtered_entries_include_remote_project());
-        assert_eq!(
-            icon_for_project_group(&delegate.window_project_groups[0]),
-            IconName::Screen
-        );
-        assert_eq!(
-            icon_for_project_group(&delegate.window_project_groups[1]),
-            IconName::Server
-        );
+        cx.update(|cx| {
+            assert!(!delegate.entry_is_remote_project(&delegate.filtered_entries[0], cx));
+            assert!(delegate.entry_is_remote_project(&delegate.filtered_entries[1], cx));
+            assert!(delegate.filtered_entries_include_remote_project(cx));
+            assert_eq!(
+                icon_for_project_group(&delegate.window_projects[0].project_group_key(cx)),
+                IconName::Screen
+            );
+            assert_eq!(
+                icon_for_project_group(&delegate.window_projects[1].project_group_key(cx)),
+                IconName::Server
+            );
+        });
     }
 
     #[gpui::test]
@@ -3060,6 +3228,125 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_project_actions_work_without_sidebar(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        for root in [path!("/a"), path!("/b")] {
+            app_state
+                .fs
+                .as_fake()
+                .insert_tree(root, json!({ "file.txt": "" }))
+                .await;
+        }
+        let window = cx
+            .update(|cx| {
+                open_paths(
+                    &[PathBuf::from(path!("/a"))],
+                    app_state.clone(),
+                    workspace::OpenOptions::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .window;
+        let workspace_b = cx
+            .update(|cx| {
+                open_paths(
+                    &[PathBuf::from(path!("/b"))],
+                    app_state.clone(),
+                    workspace::OpenOptions {
+                        requesting_window: Some(window),
+                        workspace_matching: workspace::WorkspaceMatching::None,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .workspace;
+        cx.run_until_parked();
+
+        let (workspace_a, navigation) = window
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(multi_workspace.sidebar().is_none());
+                let workspace_a = multi_workspace
+                    .members()
+                    .find(|workspace| **workspace != workspace_b)
+                    .unwrap()
+                    .clone();
+                (workspace_a, multi_workspace.navigation(cx))
+            })
+            .unwrap();
+        // The newest project group comes first.
+        assert_eq!(
+            navigation,
+            vec![
+                WindowProject::Workspace(workspace_b.clone()),
+                WindowProject::Workspace(workspace_a.clone()),
+            ]
+        );
+
+        let active = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+                .unwrap()
+        };
+        assert_eq!(active(cx), workspace_b);
+        cx.dispatch_action(window.into(), NextProject);
+        cx.run_until_parked();
+        assert_eq!(active(cx), workspace_a);
+        cx.dispatch_action(window.into(), NextProject);
+        cx.run_until_parked();
+        assert_eq!(
+            active(cx),
+            workspace_b,
+            "the last project wraps to the first"
+        );
+        cx.dispatch_action(window.into(), PreviousProject);
+        cx.run_until_parked();
+        assert_eq!(
+            active(cx),
+            workspace_a,
+            "the first project wraps to the last"
+        );
+
+        let move_is_available = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.is_action_available(&MoveProjectToNewWindow, cx)
+                })
+                .unwrap()
+        };
+        assert!(move_is_available(cx));
+        let windows_before = cx.windows();
+        cx.dispatch_action(window.into(), MoveProjectToNewWindow);
+        cx.run_until_parked();
+        let new_windows = cx
+            .windows()
+            .into_iter()
+            .filter(|window| !windows_before.contains(window))
+            .collect::<Vec<_>>();
+        assert_eq!(new_windows.len(), 1);
+        let new_window = new_windows[0].downcast::<MultiWorkspace>().unwrap();
+        let roots = |window: gpui::WindowHandle<MultiWorkspace>, cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .navigation(cx)
+                        .iter()
+                        .map(|project| project.paths(cx))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+        assert_eq!(roots(new_window, cx), vec![PathList::new(&[path!("/a")])]);
+        assert_eq!(roots(window, cx), vec![PathList::new(&[path!("/b")])]);
+        assert_eq!(active(cx), workspace_b);
+        assert!(!move_is_available(cx), "a window keeps its only project");
+    }
+
+    #[gpui::test]
     async fn test_remote_project_group_confirm_does_not_create_local_workspace(
         cx: &mut TestAppContext,
     ) {
@@ -3095,14 +3382,14 @@ mod tests {
                 let ws = mw.workspace().clone();
                 (
                     ws.clone(),
-                    mw.project_group_keys(),
+                    mw.navigation(_cx),
                     ws.read(_cx).focus_handle(_cx),
                 )
             })
             .unwrap();
 
         let mut augmented_groups = groups.clone();
-        augmented_groups.push(remote_key.clone());
+        augmented_groups.push(WindowProject::Unopened(remote_key.clone()));
 
         // Create the popover (same as the title bar does)
         let popover: Entity<RecentProjects> = cx.update(|cx| {
@@ -3214,7 +3501,7 @@ mod tests {
             2,
             "group should span both folders before removal"
         );
-        let groups = vec![active_key];
+        let groups = vec![WindowProject::Workspace(workspace.clone())];
 
         let popover: Entity<RecentProjects> = cx.update(|cx| {
             let window = cx.windows()[0];
@@ -3269,16 +3556,18 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let groups_after = picker.read_with(cx, |picker, _| {
-            picker.delegate.window_project_groups.clone()
-        });
-        assert!(
-            !groups_after.iter().any(|key| key
-                .path_list()
-                .paths()
+        let paths_after = picker.read_with(cx, |picker, cx| {
+            picker
+                .delegate
+                .window_projects
                 .iter()
-                .any(|path| path.ends_with("a"))),
-            "the removed folder should no longer appear in any This Window group, got {groups_after:?}"
+                .map(|entry| entry.paths(cx))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            paths_after,
+            vec![PathList::new(&[path!("/b")])],
+            "the removed folder should no longer appear in This Window"
         );
     }
 

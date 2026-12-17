@@ -16,6 +16,7 @@ pub mod project_search;
 pub mod project_settings;
 mod registry_archive;
 mod registry_npm;
+pub mod root_plan;
 pub mod search;
 pub mod task_inventory;
 pub mod task_store;
@@ -202,12 +203,6 @@ pub trait ProjectItem: 'static {
     fn entry_id(&self, cx: &App) -> Option<ProjectEntryId>;
     fn project_path(&self, cx: &App) -> Option<ProjectPath>;
     fn is_dirty(&self) -> bool;
-}
-
-#[derive(Debug, Clone)]
-pub enum ProjectHost<'a> {
-    Local,
-    Remote(&'a RemoteConnectionOptions),
 }
 
 /// Semantics-aware entity that is relevant to one or more [`Worktree`] with the files.

@@ -1158,10 +1158,6 @@ pub async fn derive_paths_with_position(
             parsed = PathWithPosition::from_path(original_path.to_path_buf());
         }
 
-        if let Ok(canonicalized) = fs.canonicalize(&parsed.path).await {
-            parsed.path = canonicalized;
-        }
-
         result.push(parsed);
     }
     result
@@ -1182,7 +1178,7 @@ mod tests {
     use session::Session;
     use std::{path::Path, sync::Arc, task::Poll};
     use util::path;
-    use workspace::{AppState, MultiWorkspace, Workspace};
+    use workspace::{AppState, MultiWorkspace};
 
     struct DiscardResponseSink;
 
@@ -2182,13 +2178,16 @@ mod tests {
             let window = window
                 .downcast::<MultiWorkspace>()
                 .expect("workspace window");
+            let project = project::Project::test(
+                app_state.fs.clone(),
+                [Path::new(path!("/root/project"))],
+                cx,
+            )
+            .await;
             let workspaces = window
                 .update(cx, |multi_workspace, window, cx| {
                     let original = multi_workspace.workspace().clone();
-                    multi_workspace.retain_active_workspace(cx);
-                    let project = original.read(cx).project().clone();
-                    let added =
-                        cx.new(|cx| Workspace::new(None, project, app_state.clone(), window, cx));
+                    let added = multi_workspace.test_add_workspace(project, window, cx);
                     [added, original]
                 })
                 .expect("window exists");
@@ -2206,11 +2205,15 @@ mod tests {
                     vec![PathBuf::from(path!("/root/other"))],
                     vec![],
                 ] {
+                    let mut async_cx = cx.to_async();
+                    let plan =
+                        workspace::local_root_plan(app_state.fs.clone(), &paths, &mut async_cx)
+                            .await;
                     let target = workspace::find_existing_workspace(
-                        &paths,
+                        &plan,
                         &open_options,
-                        &project::ProjectHost::Local,
-                        &mut cx.to_async(),
+                        &workspace::SerializedWorkspaceLocation::Local,
+                        &mut async_cx,
                     )
                     .expect("existing local workspace");
                     assert_eq!(target.window, window);
@@ -2384,11 +2387,13 @@ mod tests {
         // Now test the reuse functionality - should replace the existing workspace
         let workspace_paths_reuse = vec![file1_path.to_string()];
         let paths: Vec<_> = workspace_paths_reuse.iter().map(PathBuf::from).collect();
+        let mut async_cx = cx.to_async();
+        let plan = workspace::local_root_plan(app_state.fs.clone(), &paths, &mut async_cx).await;
         let window_to_replace = workspace::find_existing_workspace(
-            &paths,
+            &plan,
             &workspace::OpenOptions::default(),
-            &project::ProjectHost::Local,
-            &mut cx.to_async(),
+            &workspace::SerializedWorkspaceLocation::Local,
+            &mut async_cx,
         )
         .unwrap()
         .window;

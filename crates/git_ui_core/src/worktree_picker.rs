@@ -2810,7 +2810,7 @@ pub async fn open_remote_worktree(
                 workspace.centered_layout = centered_layout;
                 workspace
             });
-            cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+            cx.new(|cx| MultiWorkspace::with_stand_in(workspace, window, cx))
         })
         .await?;
 
@@ -2820,8 +2820,7 @@ pub async fn open_remote_worktree(
         paths,
         app_state,
         new_window,
-        None,
-        None,
+        workspace::Placement::Activate { source: None },
         cx,
     )
     .await?;
@@ -4445,10 +4444,11 @@ mod tests {
                 })
                 .unwrap(),
             vec![
+                vec![Arc::from(checkout_path("alpha").as_path())],
                 vec![Arc::from(checkout_path("beta").as_path())],
                 vec![Arc::from(checkout_path("gamma").as_path())],
             ],
-            "a checkout opened from the picker is kept when the next one is opened"
+            "every checkout is kept when the next one is opened"
         );
     }
 

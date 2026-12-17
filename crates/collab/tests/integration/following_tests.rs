@@ -18,8 +18,8 @@ use settings::{SettingsStore, SplicingVec};
 use text::{Point, ToPoint};
 use util::{path, rel_path::rel_path, test::sample_text};
 use workspace::{
-    CloseWindow, CollaboratorId, Item, MultiWorkspace, ParticipantLocation, SplitDirection,
-    Workspace, item::ItemHandle as _,
+    CloseWindow, CollaboratorId, Item, MultiWorkspace, ParticipantLocation, Placement,
+    SplitDirection, Workspace, item::ItemHandle as _,
 };
 
 use super::TestClient;
@@ -2281,7 +2281,12 @@ async fn test_active_multi_workspace_determines_participant_location(
         .update(cx_a, |multi_workspace, window, cx| {
             let workspace =
                 cx.new(|cx| Workspace::new(None, second_project.clone(), app_state, window, cx));
-            multi_workspace.activate(workspace.clone(), None, window, cx);
+            multi_workspace.place(
+                workspace.clone(),
+                Placement::Activate { source: None },
+                window,
+                cx,
+            );
             workspace
         })
         .unwrap();
@@ -2302,7 +2307,12 @@ async fn test_active_multi_workspace_determines_participant_location(
         .update(cx_a_second, |multi_workspace, window, cx| {
             let workspace =
                 cx.new(|cx| Workspace::new(None, second_project.clone(), app_state, window, cx));
-            multi_workspace.activate(workspace.clone(), None, window, cx);
+            multi_workspace.place(
+                workspace.clone(),
+                Placement::Activate { source: None },
+                window,
+                cx,
+            );
             workspace
         })
         .unwrap();
@@ -2471,6 +2481,7 @@ async fn test_active_multi_workspace_determines_follower_view(
             }),
         )
         .await;
+    client_a.fs().insert_tree(path!("/other"), json!({})).await;
     server
         .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
         .await;
@@ -2517,6 +2528,8 @@ async fn test_active_multi_workspace_determines_follower_view(
         assert_eq!(active_item.tab_content_text(0, cx), "first.txt");
     });
 
+    // A second member of the window, on another project, is shown.
+    let (other_project_a, _) = client_a.build_local_project(path!("/other"), cx_a).await;
     let multi_workspace_a = cx_a
         .window_handle()
         .downcast::<MultiWorkspace>()
@@ -2525,12 +2538,27 @@ async fn test_active_multi_workspace_determines_follower_view(
     let second_workspace_a = multi_workspace_a
         .update(cx_a, |multi_workspace, window, cx| {
             let workspace =
-                cx.new(|cx| Workspace::new(None, project_a.clone(), app_state, window, cx));
-            multi_workspace.activate(workspace.clone(), None, window, cx);
+                cx.new(|cx| Workspace::new(None, other_project_a, app_state, window, cx));
+            multi_workspace.place(
+                workspace.clone(),
+                Placement::Activate { source: None },
+                window,
+                cx,
+            );
             workspace
         })
         .unwrap();
-    second_workspace_a
+    executor.run_until_parked();
+    multi_workspace_a
+        .read_with(cx_a, |multi_workspace, _| {
+            assert!(multi_workspace.is_member(&first_workspace_a));
+            assert!(multi_workspace.is_member(&second_workspace_a));
+            assert_eq!(multi_workspace.workspace(), &second_workspace_a);
+        })
+        .unwrap();
+
+    // An item opened in the workspace that is not shown is not followed.
+    first_workspace_a
         .update_in(cx_a, |workspace, window, cx| {
             workspace.open_path(
                 (worktree_id, rel_path("second.txt")),
@@ -2547,14 +2575,8 @@ async fn test_active_multi_workspace_determines_follower_view(
         let active_item = workspace
             .active_item(cx)
             .expect("follower should have an active item");
-        assert_eq!(active_item.tab_content_text(0, cx), "second.txt");
+        assert_eq!(active_item.tab_content_text(0, cx), "first.txt");
     });
-    multi_workspace_a
-        .read_with(cx_a, |multi_workspace, _| {
-            assert!(multi_workspace.is_workspace_retained(&first_workspace_a));
-            assert!(multi_workspace.is_workspace_retained(&second_workspace_a));
-        })
-        .unwrap();
 
     cx_a.deactivate_window();
     multi_workspace_a
@@ -2567,7 +2589,7 @@ async fn test_active_multi_workspace_determines_follower_view(
         let active_item = workspace
             .active_item(cx)
             .expect("follower should retain its active item while the host is inactive");
-        assert_eq!(active_item.tab_content_text(0, cx), "second.txt");
+        assert_eq!(active_item.tab_content_text(0, cx), "first.txt");
     });
 
     cx_a.update(|window, _| window.activate_window());
@@ -2581,7 +2603,7 @@ async fn test_active_multi_workspace_determines_follower_view(
         let active_item = workspace
             .active_item(cx)
             .expect("follower should have the active workspace's item");
-        assert_eq!(active_item.tab_content_text(0, cx), "first.txt");
+        assert_eq!(active_item.tab_content_text(0, cx), "second.txt");
     });
 
     workspace_b.update_in(cx_b, |workspace, window, cx| {
