@@ -1954,13 +1954,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                                     .workspaces()
                                     .any(|workspace| workspace == &open_workspace)
                                 {
-                                    remote_connection::switch_to_workspace(
-                                        multi_workspace,
-                                        &open_workspace,
-                                        window,
-                                        cx,
-                                    )
-                                    .detach_and_log_err(cx);
+                                    multi_workspace.activate(open_workspace, None, window, cx);
                                 }
                             });
                         });

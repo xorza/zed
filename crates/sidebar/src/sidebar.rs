@@ -29,10 +29,10 @@ use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
 use gpui::{
-    Action as _, AnyElement, AnyWindowHandle, App, ClickEvent, Context, Decorations, DismissEvent,
-    Entity, EntityId, FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render,
-    SharedString, Task, TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle,
-    linear_color_stop, linear_gradient, list, prelude::*, px,
+    Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
+    FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
+    TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle, linear_color_stop,
+    linear_gradient, list, prelude::*, px,
 };
 use itertools::Itertools;
 use language_model::LanguageModelRegistry;
@@ -870,6 +870,19 @@ fn apply_worktree_label_mode(
     worktrees
 }
 
+/// Shows a [`RemoteConnectionModal`] on the given workspace and establishes
+/// an SSH connection. Suitable for passing to
+/// [`MultiWorkspace::find_or_create_workspace`] as the `connect_remote`
+/// argument.
+fn connect_remote(
+    modal_workspace: Entity<Workspace>,
+    connection_options: RemoteConnectionOptions,
+    window: &mut Window,
+    cx: &mut Context<MultiWorkspace>,
+) -> gpui::Task<anyhow::Result<Option<Entity<remote::RemoteClient>>>> {
+    remote_connection::connect_with_modal(&modal_workspace, connection_options, window, cx)
+}
+
 // Per-project-group cache of the remote default branch, used to populate the
 // "Create New Worktree" submenu without doing git I/O while the menu is open.
 enum DefaultBranchCache {
@@ -1021,10 +1034,14 @@ impl Sidebar {
                     }
                     this.schedule_update_entries(false, cx);
                 }
+                MultiWorkspaceEvent::WorkspaceReplaced { old, new } => {
+                    this.follow_replaced_workspace(*old, new, window, cx);
+                }
                 MultiWorkspaceEvent::ProjectGroupsChanged => {
                     this.schedule_update_entries(false, cx);
                 }
                 MultiWorkspaceEvent::MoveToNewWindowRequested(_) => {}
+                MultiWorkspaceEvent::ReconnectRequested(_) => {}
             },
         )
         .detach();
@@ -1361,6 +1378,41 @@ impl Sidebar {
         .detach();
     }
 
+    /// Moves the active entry to the workspace that reconnected its project. The
+    /// thread is shown there again; a terminal ended with the connection.
+    fn follow_replaced_workspace(
+        &mut self,
+        old: EntityId,
+        new: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.active_entry.take() {
+            Some(ActiveEntry::Thread {
+                thread_id,
+                session_id,
+                workspace,
+            }) if workspace.entity_id() == old => {
+                let metadata = ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .cloned();
+                if let Some(metadata) = metadata {
+                    self.active_entry = Some(ActiveEntry::Thread {
+                        thread_id,
+                        session_id,
+                        workspace: new.clone(),
+                    });
+                    self.pending_thread_activation = Some(thread_id);
+                    Self::load_agent_thread_in_workspace(new, &metadata, true, window, cx);
+                }
+            }
+            Some(ActiveEntry::Terminal { workspace, .. }) if workspace.entity_id() == old => {}
+            active_entry => self.active_entry = active_entry,
+        }
+        self.schedule_update_entries(false, cx);
+    }
+
     fn sync_active_entry_from_active_workspace(&mut self, cx: &App) {
         let panel = self
             .active_workspace(cx)
@@ -1485,34 +1537,26 @@ impl Sidebar {
         }
     }
 
-    /// Switches to the group's workspace for `path_list`, opening it if it isn't open
-    /// or lost its connection.
+    /// Opens a new workspace for a group that has no open workspaces.
     fn open_workspace_for_group(
         &mut self,
         project_group_key: &ProjectGroupKey,
-        path_list: PathList,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
-            return;
-        };
-        multi_workspace.update(cx, |multi_workspace, cx| {
-            remote_connection::switch_to_project(
-                multi_workspace,
+        if let Some(multi_workspace) = self.multi_workspace.upgrade() {
+            recent_projects::open_project_group(
+                &multi_workspace,
                 project_group_key.clone(),
-                path_list,
                 window,
                 cx,
-            )
-            .detach_and_log_err(cx);
-        });
+            );
+        }
     }
 
     fn open_workspace_and_create_entry(
         &mut self,
         project_group_key: &ProjectGroupKey,
-        path_list: PathList,
         target: NewEntryTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1521,11 +1565,20 @@ impl Sidebar {
             return;
         };
 
-        let task = multi_workspace.update(cx, |multi_workspace, cx| {
-            remote_connection::switch_to_project(
-                multi_workspace,
-                project_group_key.clone(),
+        let path_list = project_group_key.path_list().clone();
+        let host = project_group_key.host().cloned();
+        let provisional_key = Some(project_group_key.clone());
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+
+        let task = multi_workspace.update(cx, |this, cx| {
+            this.find_or_create_workspace(
                 path_list,
+                host,
+                provisional_key,
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                OpenMode::Activate,
+                None,
                 window,
                 cx,
             )
@@ -2767,7 +2820,6 @@ impl Sidebar {
                     } else {
                         this.open_workspace_and_create_entry(
                             &key,
-                            key.path_list().clone(),
                             NewEntryTarget::LastCreatedKind,
                             window,
                             cx,
@@ -3335,13 +3387,12 @@ impl Sidebar {
                                     move |window, cx| {
                                         activate_multi_workspace
                                             .update(cx, |multi_workspace, cx| {
-                                                remote_connection::switch_to_workspace(
-                                                    multi_workspace,
-                                                    &activate_workspace,
+                                                multi_workspace.activate(
+                                                    activate_workspace.clone(),
+                                                    None,
                                                     window,
                                                     cx,
-                                                )
-                                                .detach_and_log_err(cx);
+                                                );
                                             })
                                             .ok();
                                         defer_menu_dismissal(&activate_weak_menu, window, cx);
@@ -4198,18 +4249,6 @@ impl Sidebar {
             return;
         };
 
-        if workspace.read(cx).needs_reconnect(cx) {
-            let key = workspace.read(cx).project_group_key(cx);
-            self.open_workspace_and_activate_thread(
-                metadata.clone(),
-                workspace_path_list(workspace, cx),
-                &key,
-                window,
-                cx,
-            );
-            return;
-        }
-
         if self.is_thread_active_in_workspace(&metadata.thread_id, workspace, cx) {
             workspace.update(cx, |workspace, cx| {
                 workspace.focus_panel::<AgentPanel>(window, cx);
@@ -4246,25 +4285,6 @@ impl Sidebar {
     ) {
         let target_session_id = metadata.session_id.clone();
         let metadata_thread_id = metadata.thread_id;
-        let target_sidebar = target_window
-            .read(cx)
-            .ok()
-            .and_then(|multi_workspace| multi_workspace.sidebar().map(|sidebar| sidebar.to_any()))
-            .and_then(|sidebar| sidebar.downcast::<Self>().ok());
-
-        if workspace.read(cx).needs_reconnect(cx)
-            && let Some(target_sidebar) = &target_sidebar
-        {
-            AnyWindowHandle::from(target_window)
-                .update(cx, |_, window, cx| {
-                    window.activate_window();
-                    target_sidebar.update(cx, |sidebar, cx| {
-                        sidebar.activate_thread_locally(&metadata, &workspace, window, cx);
-                    });
-                })
-                .log_err();
-            return;
-        }
 
         let activated = target_window
             .update(cx, |multi_workspace, window, cx| {
@@ -4275,17 +4295,26 @@ impl Sidebar {
             .log_err()
             .is_some();
 
-        if activated && let Some(target_sidebar) = target_sidebar {
-            target_sidebar.update(cx, |sidebar, cx| {
-                sidebar.pending_thread_activation = Some(metadata_thread_id);
-                sidebar.active_entry = Some(ActiveEntry::Thread {
-                    thread_id: metadata_thread_id,
-                    session_id: target_session_id,
-                    workspace,
+        if activated {
+            if let Some(target_sidebar) = target_window
+                .read(cx)
+                .ok()
+                .and_then(|multi_workspace| {
+                    multi_workspace.sidebar().map(|sidebar| sidebar.to_any())
+                })
+                .and_then(|sidebar| sidebar.downcast::<Self>().ok())
+            {
+                target_sidebar.update(cx, |sidebar, cx| {
+                    sidebar.pending_thread_activation = Some(metadata_thread_id);
+                    sidebar.active_entry = Some(ActiveEntry::Thread {
+                        thread_id: metadata_thread_id,
+                        session_id: target_session_id,
+                        workspace,
+                    });
+                    sidebar.record_thread_access(&metadata_thread_id);
+                    sidebar.update_entries(cx);
                 });
-                sidebar.record_thread_access(&metadata_thread_id);
-                sidebar.update_entries(cx);
-            });
+            }
         }
     }
 
@@ -4346,11 +4375,20 @@ impl Sidebar {
         // reconciliation cannot synthesize an empty fallback draft.
         self.pending_thread_activation = Some(pending_thread_id);
 
-        let open_task = multi_workspace.update(cx, |multi_workspace, cx| {
-            remote_connection::switch_to_project(
-                multi_workspace,
-                project_group_key.clone(),
+        let host = project_group_key.host().cloned();
+        let provisional_key = Some(project_group_key.clone());
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+        let modal_workspace = active_workspace.clone();
+
+        let open_task = multi_workspace.update(cx, |this, cx| {
+            this.find_or_create_workspace(
                 folder_paths,
+                host,
+                provisional_key,
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                OpenMode::Activate,
+                None,
                 window,
                 cx,
             )
@@ -4358,6 +4396,10 @@ impl Sidebar {
 
         cx.spawn_in(window, async move |this, cx| {
             let result = open_task.await;
+            // Dismiss the modal as soon as the open attempt completes so
+            // failures or cancellations do not leave a stale connection modal behind.
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+
             if result.is_err() {
                 this.update(cx, |this, _cx| {
                     if this.pending_thread_activation == Some(pending_thread_id) {
@@ -4897,18 +4939,6 @@ impl Sidebar {
             return;
         };
 
-        if workspace.read(cx).needs_reconnect(cx) {
-            let key = workspace.read(cx).project_group_key(cx);
-            self.open_workspace_and_activate_terminal(
-                metadata,
-                workspace_path_list(workspace, cx),
-                &key,
-                window,
-                cx,
-            );
-            return;
-        }
-
         let terminal_id = metadata.terminal_id;
         self.record_terminal_access(terminal_id);
         self.active_entry = Some(ActiveEntry::Terminal {
@@ -4937,18 +4967,29 @@ impl Sidebar {
             return;
         };
 
-        let open_task = multi_workspace.update(cx, |multi_workspace, cx| {
-            remote_connection::switch_to_project(
-                multi_workspace,
-                project_group_key.clone(),
+        let host = project_group_key.host().cloned();
+        let provisional_key = Some(project_group_key.clone());
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+        let modal_workspace = active_workspace.clone();
+
+        let open_task = multi_workspace.update(cx, |this, cx| {
+            this.find_or_create_workspace(
                 folder_paths,
+                host,
+                provisional_key,
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                OpenMode::Activate,
+                None,
                 window,
                 cx,
             )
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let workspace = open_task.await?;
+            let result = open_task.await;
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            let workspace = result?;
             this.update_in(cx, |this, window, cx| {
                 this.activate_terminal_in_workspace(&workspace, metadata, window, cx);
             })?;
@@ -5251,9 +5292,7 @@ impl Sidebar {
                 folder_paths,
                 host,
                 Some(project_group_key),
-                move |options, window, cx| {
-                    remote_connection::connect_with_modal(&active_workspace, options, window, cx)
-                },
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
                 None,
                 OpenMode::Add,
                 None,
@@ -6287,11 +6326,6 @@ impl Sidebar {
                 metadata,
                 workspace: ThreadEntryWorkspace::Open(workspace),
             } => {
-                if workspace.read(cx).needs_reconnect(cx) {
-                    self.dismiss_thread_switcher(cx);
-                    self.activate_thread_locally(metadata, workspace, window, cx);
-                    return;
-                }
                 if let Some(multi_workspace) = self.multi_workspace.upgrade() {
                     multi_workspace.update(cx, |multi_workspace, cx| {
                         multi_workspace.activate(workspace.clone(), None, window, cx);
@@ -7047,7 +7081,6 @@ impl Sidebar {
             } else {
                 self.open_workspace_and_create_entry(
                     &key,
-                    key.path_list().clone(),
                     NewEntryTarget::LastCreatedKind,
                     window,
                     cx,
@@ -7072,13 +7105,7 @@ impl Sidebar {
             if let Some(workspace) = self.workspace_for_group(&key, cx) {
                 self.create_new_terminal(&workspace, window, cx);
             } else {
-                self.open_workspace_and_create_entry(
-                    &key,
-                    key.path_list().clone(),
-                    NewEntryTarget::Terminal,
-                    window,
-                    cx,
-                );
+                self.open_workspace_and_create_entry(&key, NewEntryTarget::Terminal, window, cx);
             }
         } else if let Some(workspace) = self.active_workspace(cx) {
             self.create_new_terminal(&workspace, window, cx);
@@ -7287,18 +7314,6 @@ impl Sidebar {
             return;
         }
 
-        if workspace.read(cx).needs_reconnect(cx) {
-            let key = workspace.read(cx).project_group_key(cx);
-            self.open_workspace_and_create_entry(
-                &key,
-                workspace_path_list(workspace, cx),
-                NewEntryTarget::LastCreatedKind,
-                window,
-                cx,
-            );
-            return;
-        }
-
         if self.should_create_terminal_for_workspace(workspace, cx) {
             self.create_new_terminal(workspace, window, cx);
         } else {
@@ -7364,18 +7379,6 @@ impl Sidebar {
             return;
         }
 
-        if workspace.read(cx).needs_reconnect(cx) {
-            let key = workspace.read(cx).project_group_key(cx);
-            self.open_workspace_and_create_entry(
-                &key,
-                workspace_path_list(workspace, cx),
-                NewEntryTarget::Terminal,
-                window,
-                cx,
-            );
-            return;
-        }
-
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
@@ -7431,20 +7434,19 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
-            return;
-        };
-        let multi_workspace = multi_workspace.read(cx);
-        let is_shown = multi_workspace
-            .last_active_workspace_for_group(key, cx)
-            .is_some_and(|workspace| {
-                workspace == *multi_workspace.workspace() && !workspace.read(cx).needs_reconnect(cx)
-            });
-        if is_shown {
-            return;
+        let workspace = self
+            .multi_workspace
+            .upgrade()
+            .and_then(|mw| mw.read(cx).last_active_workspace_for_group(key, cx))
+            .or_else(|| self.workspace_for_group(key, cx));
+        if let Some(workspace) = workspace {
+            if self.is_active_workspace(&workspace, cx) {
+                return;
+            }
+            self.activate_workspace(&workspace, window, cx);
+        } else {
+            self.open_workspace_for_group(key, window, cx);
         }
-        let path_list = multi_workspace.last_active_paths_for_group(key, cx);
-        self.open_workspace_for_group(key, path_list, window, cx);
         self.selection = None;
         self.active_entry = None;
     }

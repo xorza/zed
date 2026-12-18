@@ -16,8 +16,7 @@ use fs::Fs;
 mod wsl_picker;
 
 use remote::RemoteConnectionOptions;
-pub use remote_connection::{RemoteConnectionModal, connect};
-use remote_connection::{switch_to_project, switch_to_workspace};
+pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
 pub use remote_connections::{RemoteOpenOutcome, navigate_to_positions, open_remote_project};
 
 use disconnected_overlay::DisconnectedOverlay;
@@ -449,6 +448,8 @@ pub fn init(cx: &mut App) {
     });
 
     cx.observe_new(DisconnectedOverlay::register).detach();
+    cx.observe_new(DisconnectedOverlay::register_reconnects)
+        .detach();
 
     cx.on_action(|_: &OpenDevContainer, cx| {
         with_active_or_new_workspace(cx, move |workspace, window, cx| {
@@ -2130,24 +2131,53 @@ fn cycle_project(forward: bool, cx: &mut App) {
 }
 
 /// Shows the workspace that a navigation entry names, or opens the project
-/// group it names, connecting again to a project that lost its connection.
+/// group it names.
 fn open_window_project(
     multi_workspace: &Entity<MultiWorkspace>,
     entry: WindowProject,
     window: &mut Window,
     cx: &mut App,
 ) {
+    match entry {
+        WindowProject::Workspace(workspace) => {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.activate(workspace, None, window, cx);
+            });
+        }
+        WindowProject::Unopened(key) => open_project_group(multi_workspace, key, window, cx),
+    }
+}
+
+/// Opens a workspace in the window for one of its project groups, connecting
+/// to the group's host first when it is remote.
+pub fn open_project_group(
+    multi_workspace: &Entity<MultiWorkspace>,
+    key: ProjectGroupKey,
+    window: &mut Window,
+    cx: &mut App,
+) {
     multi_workspace.update(cx, |multi_workspace, cx| {
-        let task = match entry {
-            WindowProject::Workspace(workspace) => {
-                switch_to_workspace(multi_workspace, &workspace, window, cx)
-            }
-            WindowProject::Unopened(key) => {
-                let path_list = key.path_list().clone();
-                switch_to_project(multi_workspace, key, path_list, window, cx)
-            }
-        };
-        task.detach_and_log_err(cx);
+        let modal_workspace = multi_workspace.workspace().clone();
+        let task = multi_workspace.find_or_create_workspace(
+            key.path_list().clone(),
+            key.host().cloned(),
+            Some(key),
+            {
+                let modal_workspace = modal_workspace.clone();
+                move |options, window, cx| connect_with_modal(&modal_workspace, options, window, cx)
+            },
+            None,
+            OpenMode::Activate,
+            None,
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            let result = task.await;
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            result.map(drop)
+        })
+        .detach_and_log_err(cx);
     });
 }
 

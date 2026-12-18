@@ -32,12 +32,12 @@ mod workspace_settings;
 
 pub use dock::Panel;
 pub use multi_workspace::{
-    CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
+    CloseWorkspaceSidebar, ConnectRemote, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
     MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewThread,
     NextProject, NextThread, Placed, Placement, PreviousProject, PreviousThread, ProjectGroup,
-    ProjectGroupKey, RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent,
-    SidebarHandle, SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, WindowProject,
-    sidebar_side_context_menu,
+    ProjectGroupKey, ReconnectError, ReconnectTask, RemovalIntent, SerializedProjectGroupState,
+    Sidebar, SidebarEvent, SidebarHandle, SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar,
+    WindowProject, sidebar_side_context_menu,
 };
 pub use path_list::{PathList, SerializedPathList};
 pub use project_identity::ProjectIdentity;
@@ -77,7 +77,9 @@ pub use item::{
     ProjectItem, SerializableItem, SerializableItemHandle, WeakItemHandle,
 };
 use itertools::Itertools;
-use language::{Buffer, LanguageRegistry, Rope, language_settings::all_language_settings};
+use language::{
+    Buffer, Language, LanguageRegistry, Rope, language_settings::all_language_settings,
+};
 use managed_resources::ResourcePermission;
 use managed_resources::{ManagedResourceStore, ResourcePermissions, StateUpdated};
 pub use modal_layer::*;
@@ -5673,7 +5675,11 @@ impl Workspace {
         })
     }
 
-    fn show_project_path_errors(&mut self, errors: Vec<anyhow::Error>, cx: &mut Context<Self>) {
+    pub(crate) fn show_project_path_errors(
+        &mut self,
+        errors: Vec<anyhow::Error>,
+        cx: &mut Context<Self>,
+    ) {
         for error in errors {
             if error.error_code() == proto::ErrorCode::DevServerProjectPathDoesNotExist {
                 if let Some(path) = error.error_tag("path") {
@@ -8061,14 +8067,6 @@ impl Workspace {
         })
     }
 
-    /// Whether the project lost its remote connection and has to be opened again to be
-    /// usable. A collab project that its host stopped sharing has nothing to connect to
-    /// and can only be shown.
-    pub fn needs_reconnect(&self, cx: &App) -> bool {
-        let project = self.project.read(cx);
-        project.is_disconnected(cx) && project.remote_connection_options(cx).is_some()
-    }
-
     pub fn root_paths(&self, cx: &App) -> Vec<Arc<Path>> {
         let project = self.project().read(cx);
         project
@@ -8114,11 +8112,11 @@ impl Workspace {
         }
     }
 
-    /// Stops storing this workspace, so that the workspace that reopens its
-    /// project owns the saved state.
-    pub(crate) fn give_up_saved_state(&mut self) {
-        self.database_id.take();
-        self.leave_session();
+    /// Whether the project lost its remote connection and has a host to connect to again.
+    /// A collab project that its host stopped sharing has nothing to connect to.
+    pub fn needs_reconnect(&self, cx: &App) -> bool {
+        let project = self.project.read(cx);
+        project.is_disconnected(cx) && project.remote_connection_options(cx).is_some()
     }
 
     /// Stops storing this workspace as a part of the session.
@@ -8126,6 +8124,185 @@ impl Workspace {
         self.session_id.take();
         self._schedule_serialize_workspace.take();
         self._serialize_workspace_task.take();
+    }
+
+    /// Gives up the saved state for a successor that takes it over, so that the two
+    /// never store over each other. Returns the id it held.
+    pub(crate) fn take_saved_state(&mut self) -> Option<WorkspaceId> {
+        self.leave_session();
+        self.database_id.take()
+    }
+
+    /// The unsaved text of the project's documents, for a workspace that takes the
+    /// project's place: every file, and the untitled buffers that an item shows.
+    /// Other untitled buffers belong to a view, as a commit message does.
+    pub(crate) fn unsaved_text(&self, cx: &App) -> Vec<UnsavedText> {
+        let shown_buffers = self
+            .items(cx)
+            .flat_map(|item| item.project_item_model_ids(cx))
+            .collect::<HashSet<_>>();
+        let project = self.project.read(cx);
+        project
+            .opened_buffers(cx)
+            .into_iter()
+            .filter_map(|buffer| {
+                let shown = shown_buffers.contains(&buffer.entity_id());
+                let buffer = buffer.read(cx);
+                if !buffer.has_unsaved_edits() || (buffer.file().is_none() && !shown) {
+                    return None;
+                }
+                let abs_path = buffer.file().and_then(|file| {
+                    project.absolute_path(&ProjectPath::from_file(file.as_ref(), cx), cx)
+                });
+                Some(UnsavedText {
+                    abs_path,
+                    text: buffer.text(),
+                    language: buffer.language().cloned(),
+                })
+            })
+            .collect()
+    }
+
+    /// Puts the unsaved text of a replaced workspace into this one's buffers, and
+    /// shows each buffer that no item shows yet. Text whose file can't be opened
+    /// again goes to an untitled buffer, so none is lost.
+    pub(crate) fn restore_unsaved_text(
+        &mut self,
+        unsaved_text: Vec<UnsavedText>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let project = self.project.clone();
+        // The saved items reopened the untitled buffers they show, with their text
+        // when unsaved text is restored and empty otherwise.
+        let shown_buffers = self
+            .items(cx)
+            .flat_map(|item| item.project_item_model_ids(cx))
+            .collect::<HashSet<_>>();
+        let mut restored_untitled = project
+            .read(cx)
+            .opened_buffers(cx)
+            .into_iter()
+            .filter(|buffer| {
+                buffer.read(cx).file().is_none() && shown_buffers.contains(&buffer.entity_id())
+            })
+            .map(|buffer| {
+                let text = buffer.read(cx).text();
+                (buffer, text)
+            })
+            .collect::<Vec<_>>();
+        let (untitled_text, file_text): (Vec<_>, Vec<_>) = unsaved_text
+            .into_iter()
+            .partition(|unsaved| unsaved.abs_path.is_none());
+        let mut untitled_text = untitled_text
+            .into_iter()
+            .filter(|unsaved| {
+                let restored = restored_untitled
+                    .iter()
+                    .position(|(_, restored)| *restored == unsaved.text);
+                restored
+                    .map(|index| restored_untitled.swap_remove(index))
+                    .is_none()
+            })
+            .collect::<Vec<_>>();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut restored_buffers = Vec::with_capacity(file_text.len() + untitled_text.len());
+            for unsaved in file_text {
+                let Some(abs_path) = unsaved.abs_path.clone() else {
+                    continue;
+                };
+                let open_buffer = project.update(cx, |project, cx| {
+                    let project_path = project.find_project_path(&abs_path, cx)?;
+                    Some(project.open_buffer(project_path, cx))
+                });
+                let buffer = match open_buffer {
+                    Some(open_buffer) => open_buffer.await.log_err(),
+                    None => None,
+                };
+                if let Some(buffer) = buffer {
+                    let diff = buffer
+                        .read_with(cx, |buffer, cx| buffer.diff(unsaved.text, cx))
+                        .await;
+                    buffer.update(cx, |buffer, cx| buffer.apply_diff(diff, cx));
+                    restored_buffers.push(buffer);
+                    continue;
+                }
+                this.update(cx, |this, cx| {
+                    struct UnsavedTextMoved;
+                    let message = format!(
+                        "'{}' could not be opened again; its unsaved changes are in an untitled buffer",
+                        abs_path.display()
+                    );
+                    this.show_notification(
+                        NotificationId::composite::<UnsavedTextMoved>(
+                            abs_path.to_string_lossy().into_owned(),
+                        ),
+                        cx,
+                        |cx| {
+                            cx.new(|cx| {
+                                notifications::simple_message_notification::MessageNotification::new(
+                                    message, cx,
+                                )
+                            })
+                        },
+                    )
+                })
+                .ok();
+                untitled_text.push(UnsavedText {
+                    abs_path: None,
+                    ..unsaved
+                });
+            }
+
+            for unsaved in untitled_text {
+                // An emptied untitled buffer of the saved state takes the text, so its
+                // item shows it.
+                let emptied = restored_untitled
+                    .iter()
+                    .position(|(_, text)| text.is_empty())
+                    .map(|index| restored_untitled.swap_remove(index).0);
+                let buffer = match emptied {
+                    Some(buffer) => buffer,
+                    None => {
+                        let create_buffer = project.update(cx, |project, cx| {
+                            project.create_buffer(unsaved.language, true, cx)
+                        });
+                        let Some(buffer) = create_buffer.await.log_err() else {
+                            continue;
+                        };
+                        buffer
+                    }
+                };
+                buffer.update(cx, |buffer, cx| {
+                    buffer.set_text(unsaved.text, cx);
+                });
+                restored_buffers.push(buffer);
+            }
+
+            this.update_in(cx, |this, window, cx| {
+                let shown_buffers = this
+                    .items(cx)
+                    .flat_map(|item| item.project_item_model_ids(cx))
+                    .collect::<HashSet<_>>();
+                let pane = this.active_pane.clone();
+                for buffer in restored_buffers {
+                    if shown_buffers.contains(&buffer.entity_id()) {
+                        continue;
+                    }
+                    let project = this.project.clone();
+                    let item = cx.update_default_global(|registry: &mut ProjectItemRegistry, cx| {
+                        registry.build_item(buffer, project, None, window, cx)
+                    });
+                    if let Some(item) = item {
+                        pane.update(cx, |pane, cx| {
+                            pane.add_item(item, false, false, None, window, cx)
+                        });
+                    }
+                }
+            })
+            .ok();
+        })
     }
 
     fn remove_from_session(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
@@ -9133,16 +9310,6 @@ impl Workspace {
         })
     }
 
-    /// See [`ModalLayer::replace_modal`].
-    pub fn replace_modal<V: ModalView, B>(&mut self, window: &mut Window, cx: &mut App, build: B)
-    where
-        B: FnOnce(&mut Window, &mut Context<V>) -> V,
-    {
-        self.modal_layer.update(cx, |modal_layer, cx| {
-            modal_layer.replace_modal(window, cx, build)
-        })
-    }
-
     pub fn hide_modal(&mut self, window: &mut Window, cx: &mut App) -> bool {
         self.modal_layer
             .update(cx, |modal_layer, cx| modal_layer.hide_modal(window, cx))
@@ -10119,6 +10286,14 @@ impl PendingWorkspaceItems {
             cx,
         )
     }
+}
+
+/// The unsaved text of one buffer of a project that another one replaces.
+pub(crate) struct UnsavedText {
+    /// `None` for an untitled buffer.
+    abs_path: Option<PathBuf>,
+    text: String,
+    language: Option<Arc<Language>>,
 }
 
 fn open_items(
@@ -11862,6 +12037,7 @@ pub async fn remote_root_plan(
         });
         candidates
     });
+    let mut lost_host = None;
     for remote_client in candidates {
         let path_style = cx.update(|cx| remote_client.read(cx).path_style());
         // `ssh://` URL paths arrive unconverted, as each host has its own path style.
@@ -11885,12 +12061,17 @@ pub async fn remote_root_plan(
         {
             RootResolver::Remote(cx.update(|cx| remote_client.read(cx).proto_client()))
         } else {
+            lost_host.get_or_insert((path_style, paths));
             continue;
         };
         let known = cx.update(|cx| KnownWorkspaces::new(&location, cx));
         return Some(plan_roots(&resolver, path_style, &paths, &known).await);
     }
-    None
+    // A host that every project lost can't be asked, but a project that lost it
+    // is still matched by the paths as typed, so that the open reconnects it.
+    let (path_style, paths) = lost_host.filter(|_| window.is_none())?;
+    let known = cx.update(|cx| KnownWorkspaces::new(&location, cx));
+    Some(plan_roots(&RootResolver::AsTyped, path_style, &paths, &known).await)
 }
 
 /// The client's connection once a reconnect it is in has ended, or `None`
@@ -12598,7 +12779,7 @@ fn release_saved_state_of_disconnected_workspaces(workspace_id: WorkspaceId, cx:
         .cloned()
         .collect::<Vec<_>>();
     for workspace in disconnected_workspaces {
-        workspace.update(cx, |workspace, _| workspace.give_up_saved_state());
+        workspace.update(cx, |workspace, _| workspace.take_saved_state());
     }
 }
 
@@ -12723,27 +12904,7 @@ async fn open_remote_project_inner(
     workspace.update(cx, |workspace, cx| workspace.update_history(cx));
     cx.update(|cx| release_saved_state_of_disconnected_workspaces(workspace_id, cx));
 
-    let toolchains = db.toolchains(workspace_id).await?;
-    for (toolchain, worktree_path, path) in toolchains {
-        project
-            .update(cx, |this, cx| {
-                let Some(worktree_id) =
-                    this.find_worktree(&worktree_path, cx)
-                        .and_then(|(worktree, rel_path)| {
-                            if rel_path.is_empty() {
-                                Some(worktree.read(cx).id())
-                            } else {
-                                None
-                            }
-                        })
-                else {
-                    return Task::ready(None);
-                };
-
-                this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
-            })
-            .await;
-    }
+    restore_toolchains(&project, workspace_id, cx).await?;
 
     let items = window
         .update(cx, |_, window, cx| {
@@ -12779,6 +12940,36 @@ async fn open_remote_project_inner(
         workspace,
         items.into_iter().map(|item| item?.ok()).collect(),
     ))
+}
+
+async fn restore_toolchains(
+    project: &Entity<Project>,
+    workspace_id: WorkspaceId,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    let toolchains = db.toolchains(workspace_id).await?;
+    for (toolchain, worktree_path, path) in toolchains {
+        project
+            .update(cx, |this, cx| {
+                let Some(worktree_id) =
+                    this.find_worktree(&worktree_path, cx)
+                        .and_then(|(worktree, rel_path)| {
+                            if rel_path.is_empty() {
+                                Some(worktree.read(cx).id())
+                            } else {
+                                None
+                            }
+                        })
+                else {
+                    return Task::ready(None);
+                };
+
+                this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
+            })
+            .await;
+    }
+    Ok(())
 }
 
 fn deserialize_remote_project(
@@ -18424,83 +18615,6 @@ mod tests {
             _cx: &mut Context<ReopenableTestModal>,
         ) -> impl IntoElement {
             div().track_focus(&self.0)
-        }
-    }
-
-    struct UndismissableTestModal {
-        focus_handle: FocusHandle,
-        is_replaceable: bool,
-    }
-
-    impl EventEmitter<DismissEvent> for UndismissableTestModal {}
-
-    impl Focusable for UndismissableTestModal {
-        fn focus_handle(&self, _cx: &App) -> FocusHandle {
-            self.focus_handle.clone()
-        }
-    }
-
-    impl ModalView for UndismissableTestModal {
-        fn on_before_dismiss(
-            &mut self,
-            _window: &mut Window,
-            _cx: &mut Context<Self>,
-        ) -> DismissDecision {
-            DismissDecision::Dismiss(false)
-        }
-
-        fn is_replaceable(&self) -> bool {
-            self.is_replaceable
-        }
-    }
-
-    impl Render for UndismissableTestModal {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            div().track_focus(&self.focus_handle)
-        }
-    }
-
-    #[gpui::test]
-    async fn test_replace_modal(cx: &mut gpui::TestAppContext) {
-        init_test(cx);
-
-        for is_replaceable in [false, true] {
-            let fs = FakeFs::new(cx.executor());
-            let project = Project::test(fs, [], cx).await;
-            let (workspace, cx) =
-                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
-            workspace.update_in(cx, |workspace, window, cx| {
-                workspace.toggle_modal(window, cx, |_, cx| UndismissableTestModal {
-                    focus_handle: cx.focus_handle(),
-                    is_replaceable,
-                });
-                let undismissable = workspace.active_modal::<UndismissableTestModal>(cx);
-                assert!(undismissable.is_some());
-
-                workspace.toggle_modal(window, cx, TestModal::new);
-                assert!(workspace.active_modal::<TestModal>(cx).is_none());
-
-                workspace.replace_modal(window, cx, TestModal::new);
-                let replacement = workspace.active_modal::<TestModal>(cx);
-                assert_eq!(replacement.is_some(), is_replaceable);
-
-                workspace.replace_modal(window, cx, TestModal::new);
-                assert_eq!(workspace.active_modal::<TestModal>(cx), replacement);
-
-                workspace.hide_modal(window, cx);
-                assert!(workspace.active_modal::<TestModal>(cx).is_none());
-                assert_eq!(
-                    workspace.active_modal::<UndismissableTestModal>(cx),
-                    undismissable
-                );
-
-                workspace.replace_modal(window, cx, TestModal::new);
-                workspace.toggle_modal(window, cx, ReopenableTestModal::new);
-                assert_eq!(
-                    workspace.active_modal::<UndismissableTestModal>(cx),
-                    undismissable
-                );
-            });
         }
     }
 

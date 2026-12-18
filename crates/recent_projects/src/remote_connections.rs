@@ -19,9 +19,9 @@ pub use settings::SshConnection;
 use settings::{DevContainerConnection, ExtendingVec, RegisterSetting, Settings, WslConnection};
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
 use workspace::{
-    AppState, MultiWorkspace, OpenMode, Placement, ProjectIdentity, SerializedWorkspaceLocation,
-    Workspace, WorkspaceOpenTarget, find_existing_workspace, remote_root_plan,
-    requesting_window_workspace,
+    AppState, MultiWorkspace, OpenMode, Placement, ProjectIdentity, ReconnectError,
+    SerializedWorkspaceLocation, Workspace, WorkspaceOpenTarget, find_existing_workspace,
+    remote_root_plan, requesting_window_workspace,
 };
 
 pub use remote_connection::{
@@ -156,7 +156,7 @@ pub async fn open_remote_project(
     let location = SerializedWorkspaceLocation::Remote(connection_options.clone());
     // Without matching, only the requesting window's workspaces are candidates,
     // which are planned once connected, where the request can be cancelled.
-    let existing = if open_options.workspace_matching == workspace::WorkspaceMatching::None {
+    let mut existing = if open_options.workspace_matching == workspace::WorkspaceMatching::None {
         None
     } else {
         match remote_root_plan(&paths, &connection_options, None, cx).await {
@@ -164,6 +164,33 @@ pub async fn open_remote_project(
             None => None,
         }
     };
+
+    if let Some(target) = &mut existing
+        && cx.update(|cx| target.workspace.read(cx).needs_reconnect(cx))
+    {
+        target.window.update(cx, |multi_workspace, window, cx| {
+            window.activate_window();
+            multi_workspace.show_and_reconnect(target.workspace.clone(), None, window, cx);
+        })?;
+        // The update's events, which start the reconnect, were handled when it ended.
+        let pending_reconnect = target
+            .window
+            .read_with(cx, |multi_workspace, _| {
+                multi_workspace.pending_reconnect(&target.workspace)
+            })?
+            .context("reconnecting the project did not start")?;
+        match pending_reconnect.await {
+            Ok(workspace) => target.workspace = workspace,
+            // The project's dialog shows why it is still disconnected.
+            Err(error @ (ReconnectError::Connect(_) | ReconnectError::RootsMissing(_))) => {
+                log::info!("Failed to reconnect a remote project: {error}");
+                return Ok(RemoteOpenOutcome::Failed);
+            }
+            Err(ReconnectError::Cancelled | ReconnectError::MemberRemoved) => {
+                return Ok(RemoteOpenOutcome::Cancelled(target.window));
+            }
+        }
+    }
 
     if let Some(existing) = existing {
         if let Some(remote_connection) =
@@ -261,7 +288,7 @@ pub async fn open_remote_project(
                 window.activate_window();
                 initial_workspace.update(cx, |workspace, cx| {
                     workspace.hide_modal(window, cx);
-                    workspace.replace_modal(window, cx, |window, cx| {
+                    workspace.toggle_modal(window, cx, |window, cx| {
                         RemoteConnectionModal::new(&connection_options, paths, window, cx)
                     });
 
@@ -585,10 +612,13 @@ async fn path_exists(connection: &Arc<dyn RemoteConnection>, path: &Path) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disconnected_overlay::DisconnectedOverlay;
+    use crate::disconnected_overlay::{DisconnectedOverlay, OverlayState};
     use extension::ExtensionHostProxy;
     use fs::FakeFs;
-    use gpui::{AppContext, ClickEvent, Entity, Focusable as _, FutureExt as _, TestAppContext};
+    use gpui::{
+        AppContext, ClickEvent, Entity, Focusable as _, FutureExt as _, TestAppContext,
+        UpdateGlobal as _,
+    };
     use http_client::BlockedHttpClient;
     use language::Point;
     use picker::PickerDelegate as _;
@@ -597,10 +627,11 @@ mod tests {
     use remote_server::{HeadlessAppState, HeadlessProject};
     use rpc::proto;
     use serde_json::json;
-    use std::{cell::RefCell, rc::Rc, time::Duration};
+    use std::{cell::Cell, cell::RefCell, rc::Rc, time::Duration};
     use util::path;
     use workspace::{
-        MultiWorkspaceEvent, notifications::simple_message_notification::MessageNotification,
+        MultiWorkspaceEvent, ReconnectError,
+        notifications::simple_message_notification::MessageNotification,
     };
 
     const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -2146,25 +2177,6 @@ mod tests {
         serve_project(server_session, server_cx).await
     }
 
-    fn click_reconnect(
-        workspace: &Entity<Workspace>,
-        window: WindowHandle<MultiWorkspace>,
-        cx: &mut TestAppContext,
-    ) {
-        window
-            .update(cx, |_, window, cx| {
-                let overlay = workspace
-                    .read(cx)
-                    .active_modal::<DisconnectedOverlay>(cx)
-                    .unwrap();
-                overlay.update(cx, |overlay, cx| {
-                    overlay.handle_reconnect(&ClickEvent::default(), window, cx);
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
-    }
-
     /// The roots of each workspace in the window.
     fn workspace_roots(
         window: WindowHandle<MultiWorkspace>,
@@ -2531,246 +2543,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_reconnect_when_server_not_running(
-        cx: &mut TestAppContext,
-        server_cx: &mut TestAppContext,
-    ) {
-        let (opts, paths, app_state, window, _headless) =
-            open_connected_remote_project(cx, server_cx).await;
-        let shown_workspace = |cx: &mut TestAppContext| {
-            window
-                .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
-                .unwrap()
-        };
-        let disconnected_workspace = shown_workspace(cx);
-        let client = window_remote_client(window, cx);
-        open_remote_project(
-            opts.clone(),
-            vec![PathBuf::from(path!("/project/src/main.rs"))],
-            app_state.clone(),
-            workspace::OpenOptions::default(),
-            &mut cx.to_async(),
-        )
-        .await
-        .unwrap();
-        cx.run_until_parked();
-        let editor = disconnected_workspace
-            .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
-            .unwrap();
-        window
-            .update(cx, |_, window, cx| {
-                editor.update(cx, |editor, cx| editor.insert("// unsaved\n", window, cx));
-            })
-            .unwrap();
-
-        let _other_headless = serve_another_project(&opts, cx, server_cx).await;
-        reopen_in_window(
-            &opts,
-            vec![PathBuf::from(path!("/unrelated"))],
-            &app_state,
-            window,
-            cx,
-        )
-        .await;
-        let other_workspace = shown_workspace(cx);
-        assert_ne!(other_workspace, disconnected_workspace);
-        let other_client = window_remote_client(window, cx);
-        cx.executor()
-            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
-        cx.run_until_parked();
-
-        // The server died right after an edit, before that was stored, and reconnecting
-        // to it failed.
-        window
-            .update(cx, |_, window, cx| {
-                editor.update(cx, |editor, cx| editor.insert("// late\n", window, cx));
-            })
-            .unwrap();
-        for client in [client, other_client] {
-            client.update(cx, |client, cx| client.force_server_not_running(cx));
-        }
-        window
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.activate(disconnected_workspace.clone(), None, window, cx);
-            })
-            .unwrap();
-        cx.executor()
-            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
-        cx.run_until_parked();
-        let _restarted_headless = serve_another_project(&opts, cx, server_cx).await;
-        click_reconnect(&disconnected_workspace, window, cx);
-        assert!(!cx.has_pending_prompt());
-
-        // The disconnected workspace stays, as its edits may be stored nowhere else,
-        // and the reconnected one follows it.
-        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
-        let reconnected_workspace = shown_workspace(cx);
-        assert_eq!(
-            window_remote_client(window, cx).read_with(cx, |client, _| client.connection_state()),
-            ConnectionState::Connected
-        );
-        window
-            .read_with(cx, |multi_workspace, _| {
-                assert_eq!(
-                    multi_workspace.workspaces().collect::<Vec<_>>(),
-                    vec![
-                        &disconnected_workspace,
-                        &reconnected_workspace,
-                        &other_workspace
-                    ]
-                );
-            })
-            .unwrap();
-        let reconnected_editor = reconnected_workspace
-            .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
-            .unwrap();
-        for editor in [editor, reconnected_editor] {
-            assert_eq!(
-                editor.read_with(cx, |editor, cx| editor.text(cx)),
-                "// unsaved\n// late\nfn main() {}"
-            );
-        }
-
-        // The connected one is found from another project.
-        window
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.activate(other_workspace.clone(), None, window, cx);
-            })
-            .unwrap();
-        let unrelated_file = PathBuf::from(path!("/elsewhere/notes.txt"));
-        for (workspace_matching, requesting_window, paths) in [
-            (workspace::WorkspaceMatching::MatchExact, None, &paths),
-            (
-                workspace::WorkspaceMatching::MatchSubdirectory,
-                None,
-                &paths,
-            ),
-            (workspace::WorkspaceMatching::None, Some(window), &paths),
-            (
-                workspace::WorkspaceMatching::MatchSubdirectory,
-                None,
-                &vec![unrelated_file],
-            ),
-        ] {
-            let description = format!("{workspace_matching:?} {paths:?}");
-            let target = find_existing_remote_workspace(
-                paths,
-                &workspace::OpenOptions {
-                    workspace_matching,
-                    requesting_window,
-                    ..workspace::OpenOptions::default()
-                },
-                &opts,
-                &mut cx.to_async(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(target.workspace, reconnected_workspace, "{description}");
-        }
-        let found = window
-            .read_with(cx, |multi_workspace, cx| {
-                multi_workspace.workspace_for_paths(
-                    &workspace::PathList::new(&paths),
-                    Some(&opts),
-                    cx,
-                )
-            })
-            .unwrap();
-        assert_eq!(found, Some(reconnected_workspace.clone()));
-        let opened = open_remote_project(
-            opts.clone(),
-            paths,
-            app_state.clone(),
-            workspace::OpenOptions {
-                workspace_matching: workspace::WorkspaceMatching::MatchSubdirectory,
-                ..workspace::OpenOptions::default()
-            },
-            &mut cx.to_async(),
-        )
-        .with_timeout(OPEN_TIMEOUT, &cx.executor())
-        .await
-        .unwrap()
-        .unwrap();
-        cx.executor()
-            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
-        cx.run_until_parked();
-        assert_eq!(opened, window);
-        assert_eq!(shown_workspace(cx), reconnected_workspace);
-
-        // Only the connected workspace is stored from now on, also when the disconnected
-        // one is the last to be flushed.
-        let reconnected_editor = reconnected_workspace
-            .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
-            .unwrap();
-        window
-            .update(cx, |_, window, cx| {
-                reconnected_editor.update(cx, |editor, cx| editor.insert("// newer\n", window, cx));
-            })
-            .unwrap();
-        for workspace in [&reconnected_workspace, &disconnected_workspace] {
-            let flush_task = window
-                .update(cx, |_, window, cx| {
-                    workspace.update(cx, |workspace, cx| {
-                        workspace.flush_serialization(window, cx)
-                    })
-                })
-                .unwrap();
-            flush_task.await;
-        }
-        cx.run_until_parked();
-        window_remote_client(window, cx)
-            .update(cx, |client, cx| client.force_server_not_running(cx));
-        cx.run_until_parked();
-        let _third_headless = serve_another_project(&opts, cx, server_cx).await;
-        click_reconnect(&reconnected_workspace, window, cx);
-        let restored_workspace = shown_workspace(cx);
-        assert_ne!(restored_workspace, reconnected_workspace);
-        let restored_text = restored_workspace.read_with(cx, |workspace, cx| {
-            let editor = workspace.active_item_as::<Editor>(cx).unwrap();
-            editor.read(cx).text(cx)
-        });
-        assert_eq!(
-            restored_text,
-            reconnected_editor.read_with(cx, |editor, cx| editor.text(cx))
-        );
-    }
-
-    #[gpui::test]
-    async fn test_reconnecting_without_edits_replaces_the_disconnected_workspace(
-        cx: &mut TestAppContext,
-        server_cx: &mut TestAppContext,
-    ) {
-        let (opts, _paths, _app_state, window, _headless) =
-            open_connected_remote_project(cx, server_cx).await;
-        let mut servers = Vec::new();
-        for reconnect in 0..3 {
-            let disconnected_workspace = window
-                .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
-                .unwrap();
-            window_remote_client(window, cx)
-                .update(cx, |client, cx| client.force_server_not_running(cx));
-            cx.run_until_parked();
-            servers.push(serve_another_project(&opts, cx, server_cx).await);
-            click_reconnect(&disconnected_workspace, window, cx);
-
-            window
-                .read_with(cx, |multi_workspace, _| {
-                    let reconnected_workspace = multi_workspace.workspace();
-                    assert_ne!(
-                        reconnected_workspace, &disconnected_workspace,
-                        "reconnect {reconnect}"
-                    );
-                    assert_eq!(
-                        multi_workspace.workspaces().collect::<Vec<_>>(),
-                        vec![reconnected_workspace],
-                        "reconnect {reconnect}"
-                    );
-                })
-                .unwrap();
-        }
-    }
-
-    #[gpui::test]
     async fn test_lost_project_reopened_in_another_window(
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
@@ -2788,11 +2560,16 @@ mod tests {
         cx.run_until_parked();
 
         let _restarted_headless = serve_another_project(&opts, cx, server_cx).await;
+        // Without matching, as an open that matches reconnects the lost project in
+        // its place.
         let connected_window = open_remote_project(
             opts.clone(),
             paths.clone(),
             app_state.clone(),
-            workspace::OpenOptions::default(),
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..workspace::OpenOptions::default()
+            },
             &mut cx.to_async(),
         )
         .with_timeout(OPEN_TIMEOUT, &cx.executor())
@@ -3135,320 +2912,6 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn test_switching_to_a_disconnected_project_reconnects_it(
-        cx: &mut TestAppContext,
-        server_cx: &mut TestAppContext,
-    ) {
-        let (opts, _paths, _app_state, window, _headless) =
-            open_connected_remote_project(cx, server_cx).await;
-        let disconnected_workspace = shown_workspace(window, cx);
-        edit_main_file(window, cx).await;
-        stop_active_server(window, cx);
-        assert!(active_overlay(window, cx).is_some());
-
-        let _new_headless = serve_another_project(&opts, cx, server_cx).await;
-        // The "Disconnected" dialog is still open here.
-        let reconnected_workspace = switch_to_workspace(window, &disconnected_workspace, cx)
-            .await
-            .unwrap();
-
-        assert_ne!(reconnected_workspace, disconnected_workspace);
-        assert_eq!(shown_workspace(window, cx), reconnected_workspace);
-        // The disconnected one stays, as it holds unsaved edits.
-        assert_eq!(
-            remote_connection_states(window, cx),
-            vec![ConnectionState::Disconnected, ConnectionState::Connected]
-        );
-        assert_eq!(active_overlay(window, cx), None);
-        assert_eq!(active_editor_text(window, cx), "unsaved fn main() {}");
-
-        // Switching to the disconnected one again shows the connected one.
-        let shown = switch_to_workspace(window, &disconnected_workspace, cx)
-            .await
-            .unwrap();
-        assert_eq!(shown, reconnected_workspace);
-        assert_eq!(
-            remote_connection_states(window, cx),
-            vec![ConnectionState::Disconnected, ConnectionState::Connected]
-        );
-    }
-
-    #[gpui::test]
-    async fn test_concurrent_switches_share_the_reconnected_workspace(
-        cx: &mut TestAppContext,
-        server_cx: &mut TestAppContext,
-    ) {
-        let (opts, paths, _app_state, window, _headless) =
-            open_connected_remote_project(cx, server_cx).await;
-        stop_active_server(window, cx);
-
-        let mut headless_projects = Vec::new();
-        let mut sessions = Vec::new();
-        for _ in 0..2 {
-            headless_projects.push(serve_another_project(&opts, cx, server_cx).await);
-            let session = cx
-                .update(|cx| remote_connection::connect_reusing_pool(opts.clone(), cx))
-                .await
-                .unwrap();
-            sessions.push(session);
-        }
-        let switch_tasks = sessions.into_iter().map(|session| {
-            window
-                .update(cx, |multi_workspace, window, cx| {
-                    multi_workspace.find_or_create_workspace(
-                        workspace::PathList::new(&paths),
-                        Some(opts.clone()),
-                        None,
-                        move |_, _, _| gpui::Task::ready(Ok(session)),
-                        None,
-                        workspace::OpenMode::Activate,
-                        None,
-                        window,
-                        cx,
-                    )
-                })
-                .unwrap()
-        });
-        let opened = futures::future::try_join_all(switch_tasks).await.unwrap();
-        cx.run_until_parked();
-
-        assert_eq!(opened[0], opened[1]);
-        assert_eq!(shown_workspace(window, cx), opened[0]);
-        assert_eq!(
-            remote_connection_states(window, cx),
-            vec![ConnectionState::Connected]
-        );
-    }
-
-    #[gpui::test]
-    async fn test_failed_reconnect_does_not_take_over_the_window(
-        cx: &mut TestAppContext,
-        server_cx: &mut TestAppContext,
-    ) {
-        let (opts, paths, app_state, window, _headless) =
-            open_connected_remote_project(cx, server_cx).await;
-        let disconnected_workspace = shown_workspace(window, cx);
-        stop_active_server(window, cx);
-        let fs = app_state.fs.as_fake();
-        let mut local_workspaces = Vec::new();
-        for path in [path!("/first"), path!("/second")] {
-            fs.insert_tree(path, json!({})).await;
-            let open_task = window
-                .update(cx, |multi_workspace, window, cx| {
-                    multi_workspace.open_project(vec![path.into()], window, cx)
-                })
-                .unwrap();
-            local_workspaces.push(open_task.await.unwrap());
-        }
-
-        let [first, second] = &local_workspaces[..] else {
-            panic!("two local projects were opened");
-        };
-        for (activated_meanwhile, expected) in
-            [(Some(first), first), (None, &disconnected_workspace)]
-        {
-            window
-                .update(cx, |multi_workspace, window, cx| {
-                    multi_workspace.activate(second.clone(), None, window, cx);
-                })
-                .unwrap();
-            let (fail_tx, fail_rx) = oneshot::channel::<()>();
-            let switch_task = window
-                .update(cx, |multi_workspace, window, cx| {
-                    multi_workspace.find_or_create_workspace(
-                        workspace::PathList::new(&paths),
-                        Some(opts.clone()),
-                        None,
-                        move |_, _, cx| {
-                            cx.spawn(async move |_, _| {
-                                fail_rx.await?;
-                                anyhow::bail!("the host is unreachable")
-                            })
-                        },
-                        None,
-                        workspace::OpenMode::Activate,
-                        None,
-                        window,
-                        cx,
-                    )
-                })
-                .unwrap();
-            cx.run_until_parked();
-            if let Some(workspace) = activated_meanwhile {
-                window
-                    .update(cx, |multi_workspace, window, cx| {
-                        multi_workspace.activate(workspace.clone(), None, window, cx);
-                    })
-                    .unwrap();
-            }
-            fail_tx.send(()).unwrap();
-            assert!(switch_task.await.is_err());
-            cx.run_until_parked();
-            assert_eq!(shown_workspace(window, cx), *expected);
-        }
-    }
-
-    #[gpui::test]
-    async fn test_project_picker_reconnects_disconnected_project(
-        cx: &mut TestAppContext,
-        server_cx: &mut TestAppContext,
-    ) {
-        let (opts, _paths, _app_state, window, _headless) =
-            open_connected_remote_project(cx, server_cx).await;
-        stop_active_server(window, cx);
-        let overlay = active_overlay(window, cx);
-        assert!(overlay.is_some());
-
-        // No server is registered yet, so connecting fails.
-        pick_only_project(window, cx);
-        assert_eq!(
-            remote_connection_states(window, cx),
-            vec![ConnectionState::Disconnected]
-        );
-        assert_eq!(active_overlay(window, cx), overlay);
-
-        let _new_headless = serve_another_project(&opts, cx, server_cx).await;
-        pick_only_project(window, cx);
-        assert_eq!(
-            remote_connection_states(window, cx),
-            vec![ConnectionState::Connected]
-        );
-        assert_eq!(active_overlay(window, cx), None);
-    }
-
-    fn shown_workspace(
-        window: WindowHandle<MultiWorkspace>,
-        cx: &mut TestAppContext,
-    ) -> Entity<Workspace> {
-        window
-            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
-            .unwrap()
-    }
-
-    fn active_overlay(
-        window: WindowHandle<MultiWorkspace>,
-        cx: &mut TestAppContext,
-    ) -> Option<Entity<DisconnectedOverlay>> {
-        window
-            .read_with(cx, |multi_workspace, cx| {
-                multi_workspace.workspace().read(cx).active_modal(cx)
-            })
-            .unwrap()
-    }
-
-    /// Confirms the window's only project in the project picker.
-    fn pick_only_project(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) {
-        let picker = window
-            .update(cx, |multi_workspace, window, cx| {
-                let workspace = multi_workspace.workspace().clone();
-                let focus_handle = workspace.read(cx).focus_handle(cx);
-                let window_projects = multi_workspace.navigation(cx);
-                assert_eq!(window_projects.len(), 1);
-                let popover = crate::RecentProjects::popover(
-                    workspace.downgrade(),
-                    window_projects,
-                    Some(false),
-                    focus_handle,
-                    window,
-                    cx,
-                );
-                popover.read(cx).picker.clone()
-            })
-            .unwrap();
-        cx.run_until_parked();
-        window
-            .update(cx, |_, window, cx| {
-                picker.update(cx, |picker, cx| {
-                    let index = picker
-                        .delegate
-                        .filtered_entries
-                        .iter()
-                        .position(|entry| {
-                            matches!(entry, crate::ProjectPickerEntry::ProjectGroup(_))
-                        })
-                        .expect("the project should be listed");
-                    picker.delegate.set_selected_index(index, window, cx);
-                    picker.delegate.confirm(false, window, cx);
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
-    }
-
-    /// Switches to the workspace as the sidebar and the project picker do.
-    async fn switch_to_workspace(
-        window: WindowHandle<MultiWorkspace>,
-        workspace: &Entity<Workspace>,
-        cx: &mut TestAppContext,
-    ) -> Result<Entity<Workspace>> {
-        let switch_task = window
-            .update(cx, |multi_workspace, window, cx| {
-                remote_connection::switch_to_workspace(multi_workspace, workspace, window, cx)
-            })
-            .unwrap();
-        let shown = switch_task.await;
-        cx.run_until_parked();
-        shown
-    }
-
-    fn stop_active_server(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) {
-        window_remote_client(window, cx)
-            .update(cx, |client, cx| client.force_server_not_running(cx));
-        cx.run_until_parked();
-    }
-
-    fn remote_connection_states(
-        window: WindowHandle<MultiWorkspace>,
-        cx: &mut TestAppContext,
-    ) -> Vec<ConnectionState> {
-        window
-            .read_with(cx, |multi_workspace, cx| {
-                multi_workspace
-                    .workspaces()
-                    .filter_map(|workspace| {
-                        let client = workspace.read(cx).project().read(cx).remote_client()?;
-                        Some(client.read(cx).connection_state())
-                    })
-                    .collect()
-            })
-            .unwrap()
-    }
-
-    async fn edit_main_file(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) {
-        let open_task = window
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.workspace().update(cx, |workspace, cx| {
-                    workspace.open_abs_path(
-                        PathBuf::from(path!("/project/src/main.rs")),
-                        workspace::OpenOptions::default(),
-                        window,
-                        cx,
-                    )
-                })
-            })
-            .unwrap();
-        let editor = open_task.await.unwrap().downcast::<Editor>().unwrap();
-        window
-            .update(cx, |_, window, cx| {
-                editor.update(cx, |editor, cx| editor.insert("unsaved ", window, cx));
-            })
-            .unwrap();
-        cx.executor()
-            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
-        cx.run_until_parked();
-    }
-
-    fn active_editor_text(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) -> String {
-        window
-            .read_with(cx, |multi_workspace, cx| {
-                let workspace = multi_workspace.workspace().read(cx);
-                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
-                editor.read(cx).text(cx)
-            })
-            .unwrap()
-    }
-
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
             // Tests run in parallel, and each saves and looks up workspaces
@@ -3471,54 +2934,9 @@ mod tests {
         WindowHandle<MultiWorkspace>,
         Entity<HeadlessProject>,
     ) {
-        let app_state = init_test(cx);
-        cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
-        server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
-
-        let (opts, server_session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
-        let remote_fs = FakeFs::new(server_cx.executor());
-        remote_fs
-            .insert_tree(
-                path!("/project"),
-                json!({ "src": { "main.rs": "fn main() {}" } }),
-            )
-            .await;
-        insert_project_links(&remote_fs).await;
-        server_cx.update(HeadlessProject::init);
-        let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
-        let headless = server_cx.new(|cx| {
-            HeadlessProject::new(
-                HeadlessAppState {
-                    session: server_session.clone(),
-                    fs: remote_fs,
-                    http_client: Arc::new(BlockedHttpClient),
-                    managed_resources: HeadlessProject::create_managed_resources(
-                        server_session,
-                        cx,
-                    ),
-                    languages,
-                    extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
-                    startup_time: std::time::Instant::now(),
-                },
-                false,
-                cx,
-            )
-        });
-        drop(connect_guard);
-
         let paths = vec![PathBuf::from(path!("/project"))];
-        let window = open_remote_project(
-            opts.clone(),
-            paths.clone(),
-            app_state.clone(),
-            workspace::OpenOptions::default(),
-            &mut cx.to_async(),
-        )
-        .await
-        .unwrap();
-        cx.executor()
-            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
-        cx.run_until_parked();
+        let (opts, app_state, window, headless) =
+            open_remote_project_with_roots(paths.clone(), cx, server_cx).await;
         (opts, paths, app_state, window, headless)
     }
 
@@ -3537,5 +2955,1022 @@ mod tests {
                     .unwrap()
             })
             .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_button_reconnects_disconnected_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, _app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        stop_active_server(window, cx);
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Disconnected]
+        );
+
+        let _new_headless = start_server(&opts, cx, server_cx).await;
+        let overlay = active_overlay(window, cx).expect("the dialog should be open");
+        cx.update_window(window.into(), |_, window, cx| {
+            overlay.update(cx, |overlay, cx| {
+                overlay.handle_reconnect(&ClickEvent::default(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        assert_eq!(active_workspace_paths(window, cx), paths);
+        assert_eq!(active_overlay(window, cx), None);
+    }
+
+    #[gpui::test]
+    async fn test_showing_a_disconnected_member_reconnects_it_in_its_place(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, _paths, app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        let disconnected = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        stop_active_server(window, cx);
+        let events = record_events(window, cx);
+
+        // Showing it again while it is shown asks for nothing; its dialog is open.
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(disconnected.clone(), None, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(events.borrow().as_slice(), &[] as &[&str]);
+
+        let local = open_local_project(window, &app_state, cx).await;
+        let members_before = window
+            .read_with(cx, |multi_workspace, _| {
+                multi_workspace.workspaces().cloned().collect::<Vec<_>>()
+            })
+            .unwrap();
+        let index = members_before
+            .iter()
+            .position(|member| *member == disconnected)
+            .unwrap();
+        events.borrow_mut().clear();
+
+        let _new_headless = start_server(&opts, cx, server_cx).await;
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(disconnected.clone(), None, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                "ActiveWorkspaceChanged",
+                "ReconnectRequested",
+                "WorkspaceAdded",
+                "WorkspaceReplaced",
+                "WorkspaceRemoved",
+                "ActiveWorkspaceChanged",
+            ]
+        );
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        let members_after = window
+            .read_with(cx, |multi_workspace, _| {
+                multi_workspace.workspaces().cloned().collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(members_after.len(), members_before.len());
+        assert!(members_after.contains(&local));
+        assert_ne!(members_after[index], disconnected);
+        assert_eq!(
+            window
+                .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+                .unwrap(),
+            members_after[index]
+        );
+
+        let released = disconnected.downgrade();
+        drop((disconnected, members_before));
+        cx.run_until_parked();
+        assert!(released.upgrade().is_none());
+    }
+
+    #[gpui::test]
+    async fn test_repeated_reconnects_leave_one_member(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, _app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        let members = member_count(window, cx);
+        let mut headless_projects = Vec::new();
+        for _ in 0..3 {
+            stop_active_server(window, cx);
+            headless_projects.push(start_server(&opts, cx, server_cx).await);
+            switch_to_paths(window, &opts, &paths, cx).await.unwrap();
+        }
+
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        assert_eq!(member_count(window, cx), members);
+    }
+
+    #[gpui::test]
+    async fn test_unsaved_edits_move_to_the_reconnected_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        check_unsaved_edits_move(true, cx, server_cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_unsaved_edits_move_without_restoring_unsaved_buffers(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        check_unsaved_edits_move(false, cx, server_cx).await;
+    }
+
+    async fn check_unsaved_edits_move(
+        restore_unsaved_buffers: bool,
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, _app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        set_restore_unsaved_buffers(restore_unsaved_buffers, cx);
+        edit_main_file(window, cx).await;
+        // An edit that no editor shows, as an agent makes.
+        let lib_buffer = window
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.project().update(cx, |project, cx| {
+                        let project_path = project
+                            .find_project_path(path!("/project/src/lib.rs"), cx)
+                            .unwrap();
+                        project.open_buffer(project_path, cx)
+                    })
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        lib_buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "unsaved ")], None, cx));
+        // An untitled buffer in an editor is a document; one that only a view uses,
+        // as a commit message is, is not.
+        let project = window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.workspace().read(cx).project().clone()
+            })
+            .unwrap();
+        for (text, shown) in [("scratch", true), ("internal", false)] {
+            let buffer = project
+                .update(cx, |project, cx| project.create_buffer(None, shown, cx))
+                .await
+                .unwrap();
+            buffer.update(cx, |buffer, cx| buffer.set_text(text, cx));
+            if shown {
+                window
+                    .update(cx, |multi_workspace, window, cx| {
+                        multi_workspace.workspace().update(cx, |workspace, cx| {
+                            let editor = cx.new(|cx| {
+                                editor::Editor::for_buffer(
+                                    buffer,
+                                    Some(project.clone()),
+                                    window,
+                                    cx,
+                                )
+                            });
+                            workspace.add_item_to_active_pane(
+                                Box::new(editor),
+                                None,
+                                true,
+                                window,
+                                cx,
+                            );
+                        })
+                    })
+                    .unwrap();
+            }
+        }
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        stop_active_server(window, cx);
+
+        let _new_headless = start_server(&opts, cx, server_cx).await;
+        let reconnected = switch_to_paths(window, &opts, &paths, cx).await.unwrap();
+
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        assert_eq!(
+            editor_texts(&reconnected, cx),
+            vec![
+                "scratch".to_string(),
+                "unsaved fn main() {}".to_string(),
+                "unsaved pub fn hello() {}".to_string()
+            ]
+        );
+        assert_eq!(
+            untitled_texts(&reconnected, cx),
+            vec!["scratch".to_string()]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_text_of_a_root_gone_from_the_host_moves_to_an_untitled_buffer(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let roots = vec![
+            PathBuf::from(path!("/project")),
+            PathBuf::from(path!("/other/notes")),
+        ];
+        let (opts, _app_state, window, _headless) =
+            open_remote_project_with_roots(roots.clone(), cx, server_cx).await;
+        let open_task = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.open_abs_path(
+                        PathBuf::from(path!("/other/notes/notes.txt")),
+                        workspace::OpenOptions::default(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        let editor = open_task
+            .await
+            .unwrap()
+            .downcast::<editor::Editor>()
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| editor.insert("unsaved ", window, cx));
+            })
+            .unwrap();
+        drop(editor);
+        stop_active_server(window, cx);
+
+        let (server_session, connect_guard) =
+            RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        drop(connect_guard);
+        let _new_headless = new_headless_project(server_session, project_tree(), server_cx).await;
+        let reconnected = switch_to_paths(window, &opts, &roots, cx).await.unwrap();
+
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        assert_eq!(
+            untitled_texts(&reconnected, cx),
+            vec!["unsaved notes".to_string()]
+        );
+        assert_eq!(
+            editor_texts(&reconnected, cx),
+            vec!["unsaved notes".to_string()]
+        );
+        // One for the missing root and one for the text that moved.
+        let notification_count =
+            reconnected.read_with(cx, |workspace, _| workspace.notification_ids().len());
+        assert_eq!(notification_count, 2);
+    }
+
+    #[gpui::test]
+    async fn test_failed_reconnects_leave_the_member_in_place(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, _app_state, window, _headless) = open_remote_project_with_roots(
+            vec![PathBuf::from(path!("/project/src"))],
+            cx,
+            server_cx,
+        )
+        .await;
+        let disconnected = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        stop_active_server(window, cx);
+
+        let cancelled = reconnect_with(
+            window,
+            &disconnected,
+            |_, _, _| gpui::Task::ready(Ok(None)),
+            cx,
+        )
+        .await;
+        assert!(matches!(cancelled, Err(ReconnectError::Cancelled)));
+
+        let connect_failed = reconnect_with(
+            window,
+            &disconnected,
+            |_, _, _| gpui::Task::ready(Err(anyhow::anyhow!("the host is unreachable"))),
+            cx,
+        )
+        .await;
+        assert!(matches!(connect_failed, Err(ReconnectError::Connect(_))));
+
+        let (server_session, connect_guard) =
+            RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        drop(connect_guard);
+        let _empty_headless =
+            new_headless_project(server_session, json!({ "elsewhere": {} }), server_cx).await;
+        let roots_missing = reconnect_with(
+            window,
+            &disconnected,
+            |options, _, cx| remote_connection::connect_reusing_pool(options, cx),
+            cx,
+        )
+        .await;
+        assert!(matches!(
+            roots_missing,
+            Err(ReconnectError::RootsMissing(_))
+        ));
+
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert!(multi_workspace.pending_reconnect(&disconnected).is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_member_removed_while_connecting_stays_removed(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, _paths, app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        let disconnected = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        stop_active_server(window, cx);
+        let local = open_local_project(window, &app_state, cx).await;
+        let members = member_count(window, cx);
+
+        let _new_headless = start_server(&opts, cx, server_cx).await;
+        let (connect_tx, connect_rx) = oneshot::channel::<()>();
+        let reconnect = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.reconnect(
+                    &disconnected,
+                    Box::new(move |options, _, cx| {
+                        let connect = remote_connection::connect_reusing_pool(options, cx);
+                        cx.spawn(async move |_, _| {
+                            connect_rx.await.ok();
+                            connect.await
+                        })
+                    }),
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        let remove = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.remove(
+                    [disconnected.clone()],
+                    workspace::RemovalIntent::CloseProject,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(remove.await.unwrap());
+        connect_tx.send(()).unwrap();
+
+        assert!(matches!(
+            reconnect.await,
+            Err(ReconnectError::MemberRemoved)
+        ));
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert_eq!(multi_workspace.workspace(), &local);
+                assert!(
+                    !multi_workspace
+                        .workspaces()
+                        .any(|member| *member == disconnected)
+                );
+            })
+            .unwrap();
+        assert_eq!(member_count(window, cx), members - 1);
+        assert_eq!(remote_connection_states(window, cx), vec![]);
+    }
+
+    #[gpui::test]
+    async fn test_concurrent_reconnects_share_one_connection(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, _paths, _app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        let disconnected = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        stop_active_server(window, cx);
+        let _new_headless = start_server(&opts, cx, server_cx).await;
+
+        let connect_count = Rc::new(Cell::new(0));
+        let reconnects = (0..2)
+            .map(|_| {
+                let connect_count = connect_count.clone();
+                window
+                    .update(cx, |multi_workspace, window, cx| {
+                        multi_workspace.reconnect(
+                            &disconnected,
+                            Box::new(move |options, _, cx| {
+                                connect_count.set(connect_count.get() + 1);
+                                remote_connection::connect_reusing_pool(options, cx)
+                            }),
+                            window,
+                            cx,
+                        )
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let reconnected = futures::future::join_all(reconnects).await;
+
+        assert_eq!(connect_count.get(), 1);
+        let first = reconnected[0].clone().unwrap();
+        assert_eq!(reconnected[1].clone().unwrap(), first);
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert!(multi_workspace.pending_reconnect(&disconnected).is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_opening_a_file_of_a_disconnected_project_reconnects_it(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, _paths, app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        stop_active_server(window, cx);
+
+        let _new_headless = start_server(&opts, cx, server_cx).await;
+        let opened_window = open_remote_project(
+            opts,
+            vec![PathBuf::from(path!("/project/src/lib.rs"))],
+            app_state,
+            workspace::OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(opened_window, window);
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        assert_eq!(active_editor_text(window, cx), "pub fn hello() {}");
+    }
+
+    #[gpui::test]
+    async fn test_reconnecting_keeps_nested_roots_in_order(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        // A folder stays a root beside its parent only when it is opened first.
+        let roots = vec![
+            PathBuf::from(path!("/project/src")),
+            PathBuf::from(path!("/project")),
+        ];
+        let (opts, _app_state, window, _headless) =
+            open_remote_project_with_roots(roots.clone(), cx, server_cx).await;
+        assert_eq!(active_workspace_paths(window, cx), roots);
+        stop_active_server(window, cx);
+
+        let _new_headless = start_server(&opts, cx, server_cx).await;
+        switch_to_paths(window, &opts, &roots, cx).await.unwrap();
+
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        assert_eq!(active_workspace_paths(window, cx), roots);
+    }
+
+    #[gpui::test]
+    async fn test_project_picker_reconnects_disconnected_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, _paths, app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        stop_active_server(window, cx);
+        open_local_project(window, &app_state, cx).await;
+
+        let _new_headless = start_server(&opts, cx, server_cx).await;
+        pick_remote_project(window, cx);
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Connected]
+        );
+        assert_eq!(active_overlay(window, cx), None);
+    }
+
+    #[gpui::test]
+    async fn test_dialog_shows_why_the_project_is_still_disconnected(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (_opts, _paths, _app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        let disconnected = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        stop_active_server(window, cx);
+        let overlay = active_overlay(window, cx).unwrap();
+
+        let reconnect_failing_with = |error: Option<&'static str>, cx: &mut TestAppContext| {
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    DisconnectedOverlay::reconnect(
+                        multi_workspace,
+                        &disconnected,
+                        Box::new(move |_, _, _| {
+                            gpui::Task::ready(match error {
+                                Some(error) => Err(anyhow::anyhow!(error)),
+                                None => Ok(None),
+                            })
+                        }),
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        reconnect_failing_with(Some("the host is unreachable"), cx);
+        overlay.read_with(cx, |overlay, _| match overlay.state() {
+            OverlayState::Failed(error) => assert_eq!(error.as_ref(), "the host is unreachable"),
+            _ => panic!("the dialog should show the failure"),
+        });
+
+        reconnect_failing_with(None, cx);
+        overlay.read_with(cx, |overlay, _| {
+            assert!(matches!(overlay.state(), OverlayState::Disconnected))
+        });
+        assert_eq!(active_overlay(window, cx), Some(overlay));
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Disconnected]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_collab_project_that_stopped_sharing_is_not_reconnected(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/guest"), json!({}))
+            .await;
+        let project = Project::test(app_state.fs.clone(), [path!("/guest").as_ref()], cx).await;
+        project.update(cx, |project, cx| {
+            project.mark_as_collab_for_testing();
+            project.disconnected_from_host(cx);
+        });
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let events = record_events(window, cx);
+        let local = open_local_project(window, &app_state, cx).await;
+        let guest = window
+            .read_with(cx, |multi_workspace, _| {
+                multi_workspace
+                    .workspaces()
+                    .find(|workspace| **workspace != local)
+                    .unwrap()
+                    .clone()
+            })
+            .unwrap();
+        assert!(guest.read_with(cx, |guest, cx| !guest.needs_reconnect(cx)));
+        events.borrow_mut().clear();
+
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(guest.clone(), None, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(events.borrow().as_slice(), &["ActiveWorkspaceChanged"]);
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert_eq!(multi_workspace.workspace(), &guest);
+            })
+            .unwrap();
+    }
+
+    async fn open_remote_project_with_roots(
+        roots: Vec<PathBuf>,
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) -> (
+        RemoteConnectionOptions,
+        Arc<AppState>,
+        WindowHandle<MultiWorkspace>,
+        Entity<HeadlessProject>,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+        server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+
+        let (opts, server_session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
+        let mut tree = project_tree();
+        tree["other"] = json!({ "notes": { "notes.txt": "notes" } });
+        let headless = new_headless_project(server_session, tree, server_cx).await;
+        drop(connect_guard);
+
+        let window = open_remote_project(
+            opts.clone(),
+            roots,
+            app_state.clone(),
+            workspace::OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        (opts, app_state, window, headless)
+    }
+
+    /// The files of a host, from its root.
+    fn project_tree() -> serde_json::Value {
+        json!({
+            "project": {
+                "src": {
+                    "main.rs": "fn main() {}",
+                    "lib.rs": "pub fn hello() {}",
+                }
+            }
+        })
+    }
+
+    /// Registers a server that the next connection to `opts` reaches.
+    async fn start_server(
+        opts: &RemoteConnectionOptions,
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) -> Entity<HeadlessProject> {
+        let (server_session, connect_guard) =
+            RemoteClient::fake_server_with_opts(opts, cx, server_cx);
+        drop(connect_guard);
+        new_headless_project(server_session, project_tree(), server_cx).await
+    }
+
+    /// A server whose files are `tree`.
+    async fn new_headless_project(
+        server_session: rpc::AnyProtoClient,
+        tree: serde_json::Value,
+        server_cx: &mut TestAppContext,
+    ) -> Entity<HeadlessProject> {
+        let remote_fs = FakeFs::new(server_cx.executor());
+        remote_fs.insert_tree(path!("/"), tree).await;
+        insert_project_links(&remote_fs).await;
+        server_cx.update(HeadlessProject::init);
+        let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
+        server_cx.new(|cx| {
+            HeadlessProject::new(
+                HeadlessAppState {
+                    session: server_session.clone(),
+                    fs: remote_fs,
+                    http_client: Arc::new(BlockedHttpClient),
+                    managed_resources: HeadlessProject::create_managed_resources(
+                        server_session,
+                        cx,
+                    ),
+                    languages,
+                    extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
+                    startup_time: std::time::Instant::now(),
+                },
+                false,
+                cx,
+            )
+        })
+    }
+
+    fn stop_active_server(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) {
+        window_remote_client(window, cx)
+            .update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+    }
+
+    fn set_restore_unsaved_buffers(restore_unsaved_buffers: bool, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .session
+                        .get_or_insert_default()
+                        .restore_unsaved_buffers = Some(restore_unsaved_buffers);
+                });
+            });
+        });
+    }
+
+    /// The names of the events `window` emits from now on.
+    fn record_events(
+        window: WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> Rc<RefCell<Vec<&'static str>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        window
+            .update(cx, |_, _, cx| {
+                let events = events.clone();
+                cx.subscribe(&cx.entity(), move |_, _, event, _| {
+                    events.borrow_mut().push(match event {
+                        MultiWorkspaceEvent::ActiveWorkspaceChanged { .. } => {
+                            "ActiveWorkspaceChanged"
+                        }
+                        MultiWorkspaceEvent::WorkspaceAdded(_) => "WorkspaceAdded",
+                        MultiWorkspaceEvent::WorkspaceRemoved(_) => "WorkspaceRemoved",
+                        MultiWorkspaceEvent::WorkspaceReplaced { .. } => "WorkspaceReplaced",
+                        MultiWorkspaceEvent::ReconnectRequested(_) => "ReconnectRequested",
+                        MultiWorkspaceEvent::ProjectGroupsChanged => "ProjectGroupsChanged",
+                        MultiWorkspaceEvent::MoveToNewWindowRequested(_) => {
+                            "MoveToNewWindowRequested"
+                        }
+                    })
+                })
+                .detach();
+            })
+            .unwrap();
+        events
+    }
+
+    async fn open_local_project(
+        window: WindowHandle<MultiWorkspace>,
+        app_state: &Arc<AppState>,
+        cx: &mut TestAppContext,
+    ) -> Entity<Workspace> {
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/local"), json!({}))
+            .await;
+        let open_task = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.open_project(vec![PathBuf::from(path!("/local"))], window, cx)
+            })
+            .unwrap();
+        let local = open_task.await.unwrap();
+        cx.run_until_parked();
+        local
+    }
+
+    async fn reconnect_with(
+        window: WindowHandle<MultiWorkspace>,
+        member: &Entity<Workspace>,
+        connect: impl FnOnce(
+            RemoteConnectionOptions,
+            &mut gpui::Window,
+            &mut gpui::Context<MultiWorkspace>,
+        ) -> gpui::Task<Result<Option<Entity<RemoteClient>>>>
+        + 'static,
+        cx: &mut TestAppContext,
+    ) -> Result<Entity<Workspace>, ReconnectError> {
+        let reconnect = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.reconnect(member, Box::new(connect), window, cx)
+            })
+            .unwrap();
+        let result = reconnect.await;
+        cx.run_until_parked();
+        assert_eq!(
+            remote_connection_states(window, cx),
+            vec![ConnectionState::Disconnected]
+        );
+        window
+            .read_with(cx, |multi_workspace, _| {
+                assert!(
+                    multi_workspace
+                        .workspaces()
+                        .any(|workspace| workspace == member)
+                );
+            })
+            .unwrap();
+        result
+    }
+
+    fn member_count(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) -> usize {
+        window
+            .read_with(cx, |multi_workspace, _| {
+                multi_workspace.workspaces().count()
+            })
+            .unwrap()
+    }
+
+    fn remote_connection_states(
+        window: WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> Vec<ConnectionState> {
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace
+                    .workspaces()
+                    .filter_map(|workspace| {
+                        let client = workspace.read(cx).project().read(cx).remote_client()?;
+                        Some(client.read(cx).connection_state())
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    fn active_workspace_paths(
+        window: WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> Vec<PathBuf> {
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                let root_paths = workspace.root_paths(cx);
+                root_paths.iter().map(|path| path.to_path_buf()).collect()
+            })
+            .unwrap()
+    }
+
+    fn active_overlay(
+        window: WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> Option<Entity<DisconnectedOverlay>> {
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.workspace().read(cx).active_modal(cx)
+            })
+            .unwrap()
+    }
+
+    fn pick_remote_project(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) {
+        let picker = window
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                let focus_handle = workspace.read(cx).focus_handle(cx);
+                let window_projects = multi_workspace.navigation(cx);
+                let popover = crate::RecentProjects::popover(
+                    workspace.downgrade(),
+                    window_projects,
+                    Some(false),
+                    focus_handle,
+                    window,
+                    cx,
+                );
+                popover.read(cx).picker.clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                picker.update(cx, |picker, cx| {
+                    let delegate = &picker.delegate;
+                    let index = delegate
+                        .filtered_entries
+                        .iter()
+                        .position(|entry| match entry {
+                            crate::ProjectPickerEntry::ProjectGroup(hit) => delegate
+                                .window_projects
+                                .get(hit.candidate_id)
+                                .is_some_and(|entry| entry.project_group_key(cx).host().is_some()),
+                            _ => false,
+                        })
+                        .expect("the remote project should be listed");
+                    picker.delegate.set_selected_index(index, window, cx);
+                    picker.delegate.confirm(false, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Opens `paths` the way switching to a worktree does.
+    async fn switch_to_paths(
+        window: WindowHandle<MultiWorkspace>,
+        opts: &RemoteConnectionOptions,
+        paths: &[PathBuf],
+        cx: &mut TestAppContext,
+    ) -> Result<Entity<Workspace>> {
+        let switch_task = window
+            .update(cx, |multi_workspace, window, cx| {
+                let active_workspace = multi_workspace.workspace().clone();
+                multi_workspace.find_or_create_workspace(
+                    util::path_list::PathList::new(paths),
+                    Some(opts.clone()),
+                    None,
+                    move |options, window, cx| {
+                        remote_connection::connect_with_modal(
+                            &active_workspace,
+                            options,
+                            window,
+                            cx,
+                        )
+                    },
+                    None,
+                    workspace::OpenMode::Activate,
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        let workspace = switch_task.await;
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        workspace
+    }
+
+    async fn edit_main_file(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) {
+        let open_task = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.open_abs_path(
+                        PathBuf::from(path!("/project/src/main.rs")),
+                        workspace::OpenOptions::default(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        let editor = open_task
+            .await
+            .unwrap()
+            .downcast::<editor::Editor>()
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| editor.insert("unsaved ", window, cx));
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+    }
+
+    fn active_editor_text(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) -> String {
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                let editor = workspace.active_item_as::<editor::Editor>(cx).unwrap();
+                editor.read(cx).text(cx)
+            })
+            .unwrap()
+    }
+
+    /// The texts of the untitled buffers of `workspace`, sorted.
+    fn untitled_texts(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Vec<String> {
+        workspace.read_with(cx, |workspace, cx| {
+            let mut texts = workspace
+                .project()
+                .read(cx)
+                .opened_buffers(cx)
+                .into_iter()
+                .filter(|buffer| buffer.read(cx).file().is_none())
+                .map(|buffer| buffer.read(cx).text())
+                .collect::<Vec<_>>();
+            texts.sort();
+            texts
+        })
+    }
+
+    /// The texts of the editors of `workspace`, sorted.
+    fn editor_texts(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Vec<String> {
+        workspace.read_with(cx, |workspace, cx| {
+            let mut texts = workspace
+                .items_of_type::<editor::Editor>(cx)
+                .map(|editor| editor.read(cx).text(cx))
+                .collect::<Vec<_>>();
+            texts.sort();
+            texts
+        })
     }
 }
