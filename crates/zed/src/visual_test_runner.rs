@@ -2629,7 +2629,12 @@ fn run_multi_workspace_sidebar_visual_tests(
             });
             cx.new(|cx| {
                 let mut multi_workspace = MultiWorkspace::new(workspace1, window, cx);
-                multi_workspace.activate(workspace2, None, window, cx);
+                multi_workspace.place(
+                    workspace2,
+                    workspace::Placement::Activate { source: None },
+                    window,
+                    cx,
+                );
                 multi_workspace
             })
         },
@@ -3420,7 +3425,12 @@ fn open_sidebar_test_window(
                     let ws = cx.new(|cx| {
                         Workspace::new(None, project, app_state_for_window.clone(), window, cx)
                     });
-                    mw.activate(ws, None, window, cx);
+                    mw.place(
+                        ws,
+                        workspace::Placement::Activate { source: None },
+                        window,
+                        cx,
+                    );
                 }
                 mw
             })

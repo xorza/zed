@@ -33,6 +33,7 @@ use std::{
 };
 use util::{path_list::PathList, rel_path::rel_path};
 use workspace::{
+    NextProject, PreviousProject,
     dock::{DockPosition, PanelEvent, test::TestPanel},
     item::test::TestItem,
 };
@@ -664,7 +665,7 @@ async fn test_project_menu_of_a_group_with_delta_checkouts(cx: &mut TestAppConte
         .unwrap();
     let menu_handle = project_menu_handle(&sidebar, &project_group_keys[0], cx);
     let is_menu_open_after_open_worktree =
-        confirm_project_menu_row(&menu_handle, 1 + inactive_worktree_row, cx);
+        confirm_project_menu_row(&menu_handle, inactive_worktree_row, cx);
     cx.run_until_parked();
     assert_eq!(
         (
@@ -782,7 +783,7 @@ async fn test_project_menu_opens_the_worktree_picker_of_its_group(cx: &mut TestA
             .map(|picker| picker.entity_id())
     });
     let menu_handle = project_menu_handle(&sidebar, &project_group_key, cx);
-    let is_menu_open = confirm_project_menu_row(&menu_handle, 5, cx);
+    let is_menu_open = confirm_project_menu_row(&menu_handle, 4, cx);
     cx.run_until_parked();
     assert_eq!(
         (
@@ -7741,7 +7742,7 @@ async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
             .expect("session_id_a should exist in metadata store")
     });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.activate_thread(thread_metadata_a, &workspace_a, false, window, cx);
+        sidebar.activate_thread(thread_metadata_a, &workspace_a, window, cx);
     });
     cx.run_until_parked();
 
@@ -7789,7 +7790,7 @@ async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
             .expect("session_id_b should exist in metadata store")
     });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.activate_thread(thread_metadata_b, &workspace_b, false, window, cx);
+        sidebar.activate_thread(thread_metadata_b, &workspace_b, window, cx);
     });
     cx.run_until_parked();
 
@@ -14109,6 +14110,162 @@ async fn test_workspace_lifecycle_retains_projects_when_sidebar_is_closed(cx: &m
 }
 
 #[gpui::test]
+async fn test_next_and_previous_project_cycle_through_open_projects(cx: &mut TestAppContext) {
+    let (fs, project_a) =
+        init_multi_project_test(&["/project-a", "/project-b", "/project-c"], cx).await;
+    // `recent_projects` handles Next/Previous Project for every window.
+    cx.update(recent_projects::init);
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let workspace_b = add_test_project("/project-b", &fs, &multi_workspace, cx).await;
+    let workspace_c = add_test_project("/project-c", &fs, &multi_workspace, cx).await;
+
+    // Projects are listed newest first, so the order is C, B, A.
+    let assert_cycles = |scenario: &str, cx: &mut gpui::VisualTestContext| {
+        for expected in [&workspace_b, &workspace_a, &workspace_c] {
+            cx.dispatch_action(NextProject);
+            cx.run_until_parked();
+            multi_workspace.read_with(cx, |mw, _| {
+                assert_eq!(mw.workspace(), expected, "next project {scenario}");
+            });
+        }
+        for expected in [&workspace_a, &workspace_b, &workspace_c] {
+            cx.dispatch_action(PreviousProject);
+            cx.run_until_parked();
+            multi_workspace.read_with(cx, |mw, _| {
+                assert_eq!(mw.workspace(), expected, "previous project {scenario}");
+            });
+        }
+    };
+
+    assert_cycles("with the sidebar open", cx);
+
+    type_in_search(&sidebar, "project-c", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.contents.project_header_indices.len(), 1);
+    });
+    assert_cycles("while a search hides other projects", cx);
+
+    cx.update(|_, cx| {
+        project::DisableAiSettings::override_global(
+            project::DisableAiSettings { disable_ai: true },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |mw, cx| {
+        assert!(!mw.sidebar_enabled(cx));
+        assert!(!mw.sidebar_open());
+    });
+    assert_cycles("with AI disabled", cx);
+    multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 3));
+
+    // A workspace without roots is in no project group, so it comes last.
+    let project = project::Project::test(fs.clone() as Arc<dyn fs::Fs>, [], cx).await;
+    let workspace_without_roots = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project, window, cx)
+    });
+    let rootless = &workspace_without_roots;
+    for expected in [&workspace_c, &workspace_b, &workspace_a, rootless] {
+        cx.dispatch_action(NextProject);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), expected));
+    }
+    for expected in [&workspace_a, &workspace_b, &workspace_c, rootless] {
+        cx.dispatch_action(PreviousProject);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), expected));
+    }
+}
+
+#[gpui::test]
+async fn test_only_saved_projects_move_to_a_new_window(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    let app_state = cx.update(|cx| {
+        let app_state = workspace::AppState::test(cx);
+        workspace::init(app_state.clone(), cx);
+        app_state
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    let (remote_project, _headless, _opts) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        None,
+        cx,
+        server_cx,
+    )
+    .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    let local_project =
+        project::Project::test(app_state.fs.clone(), ["/project".as_ref()], cx).await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(app_state.fs.clone(), cx));
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+    let local_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let remote_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(remote_project, window, cx)
+    });
+    cx.update(|_, cx| {
+        project::DisableAiSettings::override_global(
+            project::DisableAiSettings { disable_ai: true },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let move_is_available = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.is_action_available(&workspace::MoveProjectToNewWindow, cx))
+    };
+
+    // A project that was never saved has nothing to reopen it from.
+    assert!(!move_is_available(cx));
+    let window_count = cx.update(|_, cx| cx.windows().len());
+    cx.dispatch_action(workspace::MoveProjectToNewWindow);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), window_count);
+    multi_workspace.read_with(cx, |mw, _| {
+        assert_eq!(mw.workspace(), &remote_workspace);
+        assert_eq!(mw.workspaces().count(), 2);
+    });
+
+    // A saved remote project reopens on its host.
+    remote_workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+    multi_workspace.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(move_is_available(cx));
+
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(local_workspace.clone(), None, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!move_is_available(cx));
+    local_workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+    multi_workspace.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(move_is_available(cx));
+}
+
+#[gpui::test]
 async fn test_workspaces_remain_retained_after_sidebar_closes(cx: &mut TestAppContext) {
     let (fs, project_a) = init_multi_project_test(
         &["/project-a", "/project-b", "/project-c", "/project-d"],
@@ -14971,7 +15128,6 @@ async fn test_delta_checkout_groups_with_its_source(cx: &mut TestAppContext) {
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(source_project, window, cx));
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
-        multi_workspace.retain_active_workspace(cx);
         multi_workspace.test_add_workspace(first_project, window, cx);
         multi_workspace.test_add_workspace(second_project, window, cx);
     });
@@ -18195,6 +18351,15 @@ async fn test_cmd_click_project_header_returns_to_last_active_linked_worktree_wo
         "cmd-click must not fall back to the main-paths workspace when a \
          linked-worktree workspace was the last-active one for the group"
     );
+
+    // Cycling projects steps through every workspace of each group, so the
+    // main checkout is reachable too.
+    cx.update(|_, cx| recent_projects::init(cx));
+    for expected in [&workspace_b, &main_workspace_a, &worktree_workspace_a] {
+        cx.dispatch_action(NextProject);
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), expected));
+    }
 }
 
 #[test]
@@ -18350,6 +18515,253 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
         local_workspace,
         "the local workspace should have re-activated during the open"
     );
+}
+
+#[gpui::test]
+async fn test_sidebar_entries_reconnect_their_disconnected_workspace(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let local_project = init_test_project("/local", cx).await;
+    cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        remote_server::HeadlessProject::init(cx);
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let local_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    let opts = RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: 1 });
+    let _first_headless = start_remote_server(&opts, cx, server_cx).await;
+    let group_key = ProjectGroupKey::new(
+        Some(opts.clone()),
+        PathList::new(&[PathBuf::from("/remote-project")]),
+    );
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_or_open_workspace_for_group(&group_key, window, cx);
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+    cx.run_until_parked();
+    let remote_clients = |cx: &mut VisualTestContext| {
+        multi_workspace.read_with(cx, |mw, cx| {
+            mw.workspaces()
+                .filter_map(|workspace| workspace.read(cx).project().read(cx).remote_client())
+                .collect::<Vec<_>>()
+        })
+    };
+    let first_clients = remote_clients(cx);
+    assert_eq!(first_clients.len(), 1);
+
+    let remote_workspace = |cx: &mut VisualTestContext| {
+        multi_workspace.read_with(cx, |mw, cx| {
+            mw.workspaces()
+                .find(|workspace| workspace.read(cx).project().read(cx).is_remote())
+                .cloned()
+                .unwrap()
+        })
+    };
+    let first_workspace = remote_workspace(cx);
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("remote-thread")),
+        Some("Remote Thread".into()),
+        Utc::now(),
+        None,
+        None,
+        &first_workspace.read_with(cx, |workspace, _| workspace.project().clone()),
+        cx,
+    );
+    let thread = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new(Arc::from("remote-thread")))
+            .cloned()
+            .unwrap()
+    });
+    let terminal = TerminalThreadMetadata {
+        terminal_id: agent_ui::TerminalId::test_new(),
+        title: "Remote Terminal".into(),
+        custom_title: None,
+        created_at: Utc::now(),
+        worktree_paths: thread.worktree_paths.clone(),
+        remote_connection: Some(opts.clone()),
+        working_directory: None,
+    };
+
+    // Without a server to connect to, the disconnected workspace is shown.
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(local_workspace.clone(), None, window, cx);
+    });
+    first_clients[0].update(cx, |client, cx| client.force_server_not_running(cx));
+    cx.run_until_parked();
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_or_open_workspace_for_group(&group_key, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+        first_workspace
+    );
+    assert_eq!(remote_clients(cx), first_clients);
+
+    type Activate = fn(
+        &mut Sidebar,
+        &Entity<Workspace>,
+        &ThreadMetadata,
+        &TerminalThreadMetadata,
+        &mut Window,
+        &mut gpui::Context<Sidebar>,
+    );
+    let activations: [(&str, Activate); 7] = [
+        ("group", |sidebar, workspace, _, _, window, cx| {
+            let key = workspace.read(cx).project_group_key(cx);
+            sidebar.activate_or_open_workspace_for_group(&key, window, cx);
+        }),
+        ("thread", |sidebar, workspace, thread, _, window, cx| {
+            sidebar.activate_thread(thread.clone(), workspace, window, cx);
+        }),
+        ("terminal", |sidebar, workspace, _, terminal, window, cx| {
+            let workspace = ThreadEntryWorkspace::Open(workspace.clone());
+            sidebar.activate_terminal_entry(terminal.clone(), workspace, window, cx);
+        }),
+        ("new entry", |sidebar, workspace, _, _, window, cx| {
+            sidebar.create_new_entry(workspace, window, cx);
+        }),
+        ("new terminal", |sidebar, workspace, _, _, window, cx| {
+            sidebar.create_new_terminal(workspace, window, cx);
+        }),
+        (
+            "thread switcher",
+            |sidebar, workspace, thread, _, window, cx| {
+                let selection = ThreadSwitcherSelection::Thread {
+                    metadata: thread.clone(),
+                    workspace: ThreadEntryWorkspace::Open(workspace.clone()),
+                };
+                sidebar.confirm_switcher_selection(&selection, window, cx);
+            },
+        ),
+        ("open worktree", |sidebar, workspace, _, _, window, cx| {
+            let multi_workspace = sidebar.multi_workspace.upgrade().unwrap();
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                remote_connection::switch_to_workspace(multi_workspace, workspace, window, cx)
+                    .detach_and_log_err(cx);
+            });
+        }),
+    ];
+    let mut headless_projects = Vec::new();
+    for (name, activate) in activations {
+        let disconnected_workspace = remote_workspace(cx);
+        let disconnected_client = remote_clients(cx).remove(0);
+        multi_workspace.update_in(cx, |mw, window, cx| {
+            mw.activate(local_workspace.clone(), None, window, cx);
+        });
+        if !disconnected_client.read_with(cx, |client, _| client.is_disconnected()) {
+            disconnected_client.update(cx, |client, cx| client.force_server_not_running(cx));
+        }
+        cx.run_until_parked();
+
+        headless_projects.push(start_remote_server(&opts, cx, server_cx).await);
+        sidebar.update_in(cx, |sidebar, window, cx| {
+            activate(
+                sidebar,
+                &disconnected_workspace,
+                &thread,
+                &terminal,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let clients = remote_clients(cx);
+        assert_eq!(clients.len(), 1, "{name}");
+        assert_ne!(clients[0], disconnected_client, "{name}");
+        assert!(
+            !clients[0].read_with(cx, |client, _| client.is_disconnected()),
+            "{name}"
+        );
+        assert_eq!(
+            multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+            remote_workspace(cx),
+            "{name}"
+        );
+        assert!(
+            local_workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<remote_connection::RemoteConnectionModal>(cx)
+                    .is_none()
+            }),
+            "{name}"
+        );
+    }
+
+    // The sidebar of another window connects again in the project's own window.
+    let disconnected_workspace = remote_workspace(cx);
+    let disconnected_client = remote_clients(cx).remove(0);
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(local_workspace.clone(), None, window, cx);
+    });
+    disconnected_client.update(cx, |client, cx| client.force_server_not_running(cx));
+    cx.run_until_parked();
+    let other_project =
+        project::Project::test(FakeFs::new(cx.executor()) as Arc<dyn fs::Fs>, [], cx).await;
+    let (other_multi_workspace, other_cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(other_project, window, cx));
+    let other_sidebar = setup_sidebar(&other_multi_workspace, other_cx);
+    headless_projects.push(start_remote_server(&opts, other_cx, server_cx).await);
+    other_sidebar.update_in(other_cx, |sidebar, window, cx| {
+        sidebar.activate_thread(thread.clone(), &disconnected_workspace, window, cx);
+    });
+    other_cx.run_until_parked();
+
+    assert_eq!(
+        other_multi_workspace.read_with(other_cx, |mw, _| mw.workspaces().count()),
+        1
+    );
+    let clients = remote_clients(other_cx);
+    assert_eq!(clients.len(), 1);
+    assert!(!clients[0].read_with(other_cx, |client, _| client.is_disconnected()));
+    assert_eq!(
+        multi_workspace.read_with(other_cx, |mw, _| mw.workspace().clone()),
+        remote_workspace(other_cx)
+    );
+}
+
+async fn start_remote_server(
+    opts: &RemoteConnectionOptions,
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) -> Entity<remote_server::HeadlessProject> {
+    let (server_session, _) = remote::RemoteClient::fake_server_with_opts(opts, cx, server_cx);
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/remote-project", serde_json::json!({ "src": {} }))
+        .await;
+    let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
+    server_cx.new(|cx| {
+        remote_server::HeadlessProject::new(
+            remote_server::HeadlessAppState {
+                session: server_session.clone(),
+                fs: server_fs,
+                http_client: Arc::new(http_client::BlockedHttpClient),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    server_session,
+                    cx,
+                ),
+                languages,
+                extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            cx,
+        )
+    })
 }
 
 fn set_sidebar_test_panel_alpha(alpha: f32, cx: &mut VisualTestContext) {
