@@ -1,4 +1,7 @@
 use anyhow::{Context as _, Result};
+use collections::HashMap;
+use futures::FutureExt as _;
+use futures::future::Shared;
 
 use gpui::{
     AnyView, App, Context, Corners, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle,
@@ -7,12 +10,14 @@ use gpui::{
 };
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project, WorktreePaths};
-use remote::RemoteConnectionOptions;
+use remote::{RemoteClient, RemoteConnectionOptions};
 use settings::Settings;
 pub use settings::SidebarSide;
 use std::cell::Cell;
+use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use ui::prelude::*;
 use util::ResultExt;
 use util::path_list::PathList;
@@ -26,14 +31,14 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 
 use crate::open_remote_project_with_existing_connection;
 use crate::{
-    CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    OpenOptions, Panel, ProjectIdentity, Workspace, WorkspaceId, WorkspaceMatching,
-    client_side_decorations_with_rounded_corners, local_root_plan, open_paths,
+    AppState, CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView,
+    OpenMode, OpenOptions, Panel, ProjectIdentity, Workspace, WorkspaceId, WorkspaceMatching,
+    client_side_decorations_with_rounded_corners, local_root_plan, open_items, open_paths,
     persistence::{
         WorkspaceDb,
         model::{MultiWorkspaceState, SerializedWorkspaceLocation, SessionWorkspace},
     },
-    project_identity,
+    project_identity, restore_toolchains,
 };
 
 actions!(
@@ -115,11 +120,55 @@ pub enum MultiWorkspaceEvent {
     },
     WorkspaceAdded(Entity<Workspace>),
     WorkspaceRemoved(EntityId),
+    /// A member was swapped for the workspace that reconnected its project.
+    /// Emitted between `WorkspaceAdded(new)` and `WorkspaceRemoved(old)`.
+    WorkspaceReplaced {
+        old: EntityId,
+        new: Entity<Workspace>,
+    },
+    /// The shown member lost its remote connection and should reconnect.
+    ReconnectRequested(Entity<Workspace>),
     ProjectGroupsChanged,
     /// The user asked to move a member to a new window, which only the crate
     /// that opens remote projects can reopen.
     MoveToNewWindowRequested(Entity<Workspace>),
 }
+
+/// Establishes the connection for a reconnect; resolves to `None` when cancelled.
+pub type ConnectRemote = Box<
+    dyn FnOnce(
+        RemoteConnectionOptions,
+        &mut Window,
+        &mut Context<MultiWorkspace>,
+    ) -> Task<Result<Option<Entity<RemoteClient>>>>,
+>;
+
+pub type ReconnectTask = Shared<Task<Result<Entity<Workspace>, ReconnectError>>>;
+
+/// Why a reconnect left the member in place.
+#[derive(Clone, Debug)]
+pub enum ReconnectError {
+    /// The connection prompt was cancelled.
+    Cancelled,
+    /// Connecting to the host failed.
+    Connect(Arc<anyhow::Error>),
+    /// None of the member's roots opened on the new connection.
+    RootsMissing(Arc<anyhow::Error>),
+    /// The member left the window while connecting.
+    MemberRemoved,
+}
+
+impl fmt::Display for ReconnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "The connection was cancelled"),
+            Self::Connect(error) | Self::RootsMissing(error) => write!(f, "{error:#}"),
+            Self::MemberRemoved => write!(f, "The project was closed while connecting"),
+        }
+    }
+}
+
+impl std::error::Error for ReconnectError {}
 
 pub enum SidebarEvent {
     SerializeNeeded,
@@ -421,6 +470,9 @@ pub struct MultiWorkspace {
     sidebar_overlay: Option<AnyView>,
     pending_bindings_popup: Option<AnyView>,
     pending_removal_tasks: Vec<Task<()>>,
+    /// In-flight reconnects by the member they revive, at most one per member;
+    /// each task removes its entry when it resolves.
+    reconnects: HashMap<EntityId, ReconnectTask>,
     _serialize_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     previous_focus_handle: Option<FocusHandle>,
@@ -500,6 +552,7 @@ impl MultiWorkspace {
             sidebar_overlay: None,
             pending_bindings_popup: None,
             pending_removal_tasks: Vec::new(),
+            reconnects: HashMap::default(),
             _serialize_task: None,
             _subscriptions: vec![release_subscription, settings_subscription],
             previous_focus_handle: None,
@@ -1115,14 +1168,6 @@ impl MultiWorkspace {
             .map(|(_, workspace)| workspace.clone())
     }
 
-    /// The paths to open to return to a group: those of its last active workspace,
-    /// which may be a linked worktree, or else those of the group itself.
-    pub fn last_active_paths_for_group(&self, key: &ProjectGroupKey, cx: &App) -> PathList {
-        self.last_active_workspace_for_group(key, cx)
-            .map(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)))
-            .unwrap_or_else(|| key.path_list().clone())
-    }
-
     pub fn group_state_by_key(&self, key: &ProjectGroupKey) -> Option<&ProjectGroupState> {
         self.project_groups.iter().find(|group| group.key == *key)
     }
@@ -1305,37 +1350,30 @@ impl MultiWorkspace {
     }
 
     /// Finds an existing workspace whose root paths and host exactly match,
-    /// preferring a connected one, and then the last active one.
+    /// preferring a connected one.
     pub fn workspace_for_paths(
         &self,
         path_list: &PathList,
         host: Option<&RemoteConnectionOptions>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
-        self.held
-            .iter()
-            .filter(|held| held.role == Role::Member)
-            .filter(|held| {
-                let workspace = held.workspace.read(cx);
+        self.members()
+            .filter(|workspace| {
+                let workspace = workspace.read(cx);
                 workspace.project().read(cx).remote_connection_options(cx) == host
                     && PathList::new(&workspace.root_paths(cx)) == *path_list
             })
-            .max_by_key(|held| {
-                let project = held.workspace.read(cx).project().read(cx);
-                (!project.is_disconnected(cx), held.activated_at)
-            })
-            .map(|held| held.workspace.clone())
+            .min_by_key(|workspace| workspace.read(cx).project().read(cx).is_disconnected(cx))
+            .cloned()
     }
 
     /// Finds an existing workspace whose paths match, or creates a new one.
     ///
     /// For local projects (`host` is `None`), this delegates to
     /// [`Self::find_or_create_local_workspace`]. For remote projects, it
-    /// tries an exact path match and, if no connected workspace is found,
+    /// tries an exact path match and, if no existing workspace is found,
     /// calls `connect_remote` to establish a connection and creates a new
-    /// remote workspace, which replaces a disconnected one. If that fails, the
-    /// disconnected one is shown, unless another workspace was activated
-    /// meanwhile.
+    /// remote workspace.
     ///
     /// The `connect_remote` closure is responsible for any user-facing
     /// connection UI (e.g. password prompts). It receives the connection
@@ -1360,14 +1398,23 @@ impl MultiWorkspace {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
         // A collaboration guest's project names no host, though its paths are on one.
-        let existing_workspace = self
+        if let Some(workspace) = self
             .workspace_for_paths(&paths, host.as_ref(), cx)
-            .filter(|workspace| workspace.read(cx).identity(cx).is_some());
-        if let Some(workspace) = &existing_workspace
-            && !workspace.read(cx).needs_reconnect(cx)
+            .filter(|workspace| workspace.read(cx).identity(cx).is_some())
         {
-            self.activate(workspace.clone(), source_workspace, window, cx);
-            return Task::ready(Ok(workspace.clone()));
+            self.show_and_reconnect(workspace.clone(), source_workspace, window, cx);
+            if !workspace.read(cx).needs_reconnect(cx) {
+                return Task::ready(Ok(workspace));
+            }
+            // The reconnect is registered when this update's events are handled.
+            return cx.spawn(async move |this, cx| {
+                let pending_reconnect =
+                    this.read_with(cx, |this, _| this.pending_reconnect(&workspace))?;
+                match pending_reconnect {
+                    Some(reconnect) => Ok(reconnect.await?),
+                    None => Ok(workspace),
+                }
+            });
         }
 
         let Some(connection_options) = host else {
@@ -1387,7 +1434,7 @@ impl MultiWorkspace {
         let connect_task = connect_remote(connection_options.clone(), window, cx);
         let paths_vec = paths.ordered_paths().cloned().collect::<Vec<_>>();
 
-        let open_task = cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |_this, cx| {
             let session = connect_task
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Remote connection was cancelled"))?;
@@ -1453,28 +1500,6 @@ impl MultiWorkspace {
             )
             .await?;
             Ok(workspace)
-        });
-
-        let Some(disconnected_workspace) = existing_workspace else {
-            return open_task;
-        };
-        let previous_workspace = self.workspace().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = open_task.await;
-            if result.is_err() {
-                // Its dialog says that the connection is lost, and it may hold edits
-                // that are stored nowhere else. Someone who went to another project
-                // while this one was connecting stays there.
-                this.update_in(cx, |this, window, cx| {
-                    if this.is_member(&disconnected_workspace)
-                        && *this.workspace() == previous_workspace
-                    {
-                        this.activate(disconnected_workspace, None, window, cx);
-                    }
-                })
-                .log_err();
-            }
-            result
         })
     }
 
@@ -1686,7 +1711,7 @@ impl MultiWorkspace {
         let Placed::Inserted(new) = &placed else {
             return placed;
         };
-        old.update(cx, |old, _| old.give_up_saved_state());
+        old.update(cx, |old, _| old.take_saved_state());
         if let Some(old_index) = self.held_index(old)
             && let Some(new_index) = self.held_index(new)
         {
@@ -1755,8 +1780,133 @@ impl MultiWorkspace {
         });
 
         cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged { source_workspace });
+        self.request_reconnect(&workspace, cx);
         self.serialize(cx);
         self.focus_active_workspace(window, cx);
+        cx.notify();
+    }
+
+    /// Asks for `member` to reconnect if it is the shown member and lost its remote
+    /// connection. Showing such a member asks on its own.
+    pub fn request_reconnect(&mut self, member: &Entity<Workspace>, cx: &mut Context<Self>) {
+        if self.workspace() == member && member.read(cx).needs_reconnect(cx) {
+            cx.emit(MultiWorkspaceEvent::ReconnectRequested(member.clone()));
+        }
+    }
+
+    /// Shows `member` and, if it lost its connection, asks for a reconnect also when
+    /// it was shown already.
+    pub fn show_and_reconnect(
+        &mut self,
+        member: Entity<Workspace>,
+        source_workspace: Option<WeakEntity<Workspace>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if *self.workspace() == member {
+            self.focus_active_workspace(window, cx);
+            self.request_reconnect(&member, cx);
+        } else {
+            self.activate(member, source_workspace, window, cx);
+        }
+    }
+
+    /// The reconnect running for `member`, for an open that waits on it.
+    pub fn pending_reconnect(&self, member: &Entity<Workspace>) -> Option<ReconnectTask> {
+        self.reconnects.get(&member.entity_id()).cloned()
+    }
+
+    /// Reopens the project of `member` on a new connection and puts the resulting
+    /// workspace in its place, or joins the reconnect already running for it. On
+    /// failure the member stays as it was. A member that needs no reconnect is
+    /// its own result.
+    pub fn reconnect(
+        &mut self,
+        member: &Entity<Workspace>,
+        connect: ConnectRemote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ReconnectTask {
+        if let Some(reconnect) = self.pending_reconnect(member) {
+            return reconnect;
+        }
+        if !self.is_member(member) {
+            return Task::ready(Err(ReconnectError::MemberRemoved)).shared();
+        }
+        let workspace = member.read(cx);
+        let connection_options = workspace
+            .project()
+            .read(cx)
+            .remote_connection_options(cx)
+            .cloned();
+        let Some(connection_options) = connection_options.filter(|_| workspace.needs_reconnect(cx))
+        else {
+            return Task::ready(Ok(member.clone())).shared();
+        };
+        let roots = workspace
+            .root_paths(cx)
+            .iter()
+            .map(|root| root.to_path_buf())
+            .collect::<Vec<_>>();
+        let app_state = workspace.app_state().clone();
+
+        let connect_task = connect(connection_options, window, cx);
+        let member_id = member.entity_id();
+        let reconnect = cx
+            .spawn_in(window, {
+                let old = member.clone();
+                async move |this, cx| {
+                    let result =
+                        reconnect_member(this.clone(), old, connect_task, roots, app_state, cx)
+                            .await;
+                    this.update(cx, |this, _| this.reconnects.remove(&member_id))
+                        .ok();
+                    result
+                }
+            })
+            .shared();
+        self.reconnects.insert(member_id, reconnect.clone());
+        reconnect
+    }
+
+    /// Puts `new` in `old`'s row: its activation stamp and with it whether it is
+    /// shown carry over.
+    fn swap_member(
+        &mut self,
+        old: &Entity<Workspace>,
+        new: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .held_index(old)
+            .filter(|index| self.held[*index].role == Role::Member)
+        else {
+            return;
+        };
+        let shown = index == self.displayed_index();
+        self.register_workspace(&new, window, cx);
+        self.held[index].workspace = new.clone();
+        self.ensure_project_group_state(new.read(cx).project_group_key(cx));
+        cx.emit(MultiWorkspaceEvent::WorkspaceAdded(new.clone()));
+        cx.emit(MultiWorkspaceEvent::WorkspaceReplaced {
+            old: old.entity_id(),
+            new: new.clone(),
+        });
+        cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(old.entity_id()));
+        old.update(cx, |old, _| old.leave_session());
+
+        if shown {
+            self.active_workspace_id.set(new.entity_id());
+            new.update(cx, |workspace, cx| {
+                workspace.refresh_window_state(window, cx)
+            });
+            cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged {
+                source_workspace: None,
+            });
+            self.focus_active_workspace(window, cx);
+        }
+        self.serialize(cx);
         cx.notify();
     }
 
@@ -2579,4 +2729,130 @@ impl Render for MultiWorkspace {
             cx,
         )
     }
+}
+
+async fn reconnect_member(
+    this: WeakEntity<MultiWorkspace>,
+    old: Entity<Workspace>,
+    connect: Task<Result<Option<Entity<RemoteClient>>>>,
+    roots: Vec<PathBuf>,
+    app_state: Arc<AppState>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<Entity<Workspace>, ReconnectError> {
+    let client = connect
+        .await
+        .map_err(|error| ReconnectError::Connect(Arc::new(error)))?
+        .ok_or(ReconnectError::Cancelled)?;
+    let project = cx
+        .update(|_, cx| {
+            Project::remote(
+                client,
+                app_state.client.clone(),
+                app_state.managed_resources.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                true,
+                cx,
+            )
+        })
+        .map_err(|_| ReconnectError::MemberRemoved)?;
+
+    // Roots are opened in their original order, as a folder inside another root is
+    // a root of its own only when it is opened first.
+    let mut root_errors = Vec::new();
+    for root in &roots {
+        let open_root = cx
+            .update(|_, cx| Workspace::project_path_for_path(project.clone(), root, true, cx))
+            .map_err(|_| ReconnectError::MemberRemoved)?;
+        if let Err(error) = open_root.await {
+            root_errors.push(error);
+        }
+    }
+    if root_errors.len() == roots.len()
+        && let Some(error) = root_errors.pop()
+    {
+        return Err(ReconnectError::RootsMissing(Arc::new(error)));
+    }
+
+    let db = cx
+        .update(|_, cx| WorkspaceDb::global(cx))
+        .map_err(|_| ReconnectError::MemberRemoved)?;
+    if old.read_with(cx, |old, _| old.database_id().is_some()) {
+        let flush = cx
+            .update(|window, cx| old.update(cx, |old, cx| old.flush_serialization(window, cx)))
+            .map_err(|_| ReconnectError::MemberRemoved)?;
+        flush.await;
+    }
+    // A member whose saved state a reopen elsewhere took over starts a new one.
+    let fresh_id = if old.read_with(cx, |old, _| old.database_id().is_none()) {
+        db.next_id().await.log_err()
+    } else {
+        None
+    };
+
+    let (new, saved_state_id) = this
+        .update_in(cx, |this, window, cx| {
+            if !this.is_member(&old) {
+                return Err(ReconnectError::MemberRemoved);
+            }
+            let saved_state_id = old.update(cx, |old, _| old.take_saved_state());
+            let new = cx.new(|cx| {
+                let workspace = Workspace::new(
+                    saved_state_id.or(fresh_id),
+                    project.clone(),
+                    app_state.clone(),
+                    window,
+                    cx,
+                );
+                workspace.update_history(cx);
+                workspace
+            });
+            this.swap_member(&old, new.clone(), window, cx);
+            Ok((new, saved_state_id))
+        })
+        .map_err(|_| ReconnectError::MemberRemoved)??;
+
+    if let Some(saved_state_id) = saved_state_id {
+        restore_toolchains(&project, saved_state_id, cx)
+            .await
+            .log_err();
+        let serialized_workspace = cx
+            .background_spawn({
+                let db = db.clone();
+                async move { db.workspace_for_id(saved_state_id) }
+            })
+            .await;
+        if let Some(serialized_workspace) = serialized_workspace {
+            let open_saved_items = cx.update(|window, cx| {
+                new.update(cx, |workspace, cx| {
+                    workspace.centered_layout = serialized_workspace.centered_layout;
+                    open_items(
+                        workspace,
+                        Some(serialized_workspace),
+                        Vec::new(),
+                        window,
+                        cx,
+                    )
+                })
+            });
+            if let Ok(open_saved_items) = open_saved_items {
+                open_saved_items.await.log_err();
+            }
+        }
+    }
+
+    // After the saved items, so that their saved contents never land over the text.
+    let unsaved_text = old.read_with(cx, |old, cx| old.unsaved_text(cx));
+    if let Ok(restore_unsaved_text) = cx.update(|window, cx| {
+        new.update(cx, |workspace, cx| {
+            workspace.restore_unsaved_text(unsaved_text, window, cx)
+        })
+    }) {
+        restore_unsaved_text.await;
+    }
+    new.update(cx, |workspace, cx| {
+        workspace.show_project_path_errors(root_errors, cx)
+    });
+    Ok(new)
 }
