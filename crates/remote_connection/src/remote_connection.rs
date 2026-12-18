@@ -19,7 +19,9 @@ use ui::{
     prelude::*,
 };
 use ui_input::{ERASED_EDITOR_FACTORY, ErasedEditor};
-use workspace::{DismissDecision, ModalView, Workspace};
+use workspace::{
+    DismissDecision, ModalView, MultiWorkspace, OpenMode, PathList, ProjectGroupKey, Workspace,
+};
 
 pub struct RemoteConnectionPrompt {
     connection_string: SharedString,
@@ -570,7 +572,7 @@ pub fn connect_with_modal(
     }
 
     workspace.update(cx, |workspace, cx| {
-        workspace.toggle_modal(window, cx, |window, cx| {
+        workspace.replace_modal(window, cx, |window, cx| {
             RemoteConnectionModal::new(&connection_options, Vec::new(), window, cx)
         });
         let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx) else {
@@ -596,14 +598,59 @@ pub fn connect_with_modal(
 /// outlive the connection flow — for example, when the modal is shown
 /// on a local workspace before switching to a newly-created remote
 /// workspace.
-pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut gpui::AsyncWindowContext) {
-    workspace
-        .update_in(cx, |workspace, _window, cx| {
-            if let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx) {
-                modal.update(cx, |modal, cx| modal.finished(cx));
-            }
-        })
-        .ok();
+pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut AsyncApp) {
+    workspace.update(cx, |workspace, cx| {
+        if let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx) {
+            modal.update(cx, |modal, cx| modal.finished(cx));
+        }
+    });
+}
+
+/// Switches to the workspace of the project group `key` with the roots `paths`,
+/// opening it if it isn't open or lost its connection. Connecting shows a
+/// [`RemoteConnectionModal`] on the active workspace.
+pub fn switch_to_project(
+    multi_workspace: &mut MultiWorkspace,
+    key: ProjectGroupKey,
+    paths: PathList,
+    window: &mut Window,
+    cx: &mut Context<MultiWorkspace>,
+) -> Task<Result<Entity<Workspace>>> {
+    let active_workspace = multi_workspace.workspace().clone();
+    let modal_workspace = active_workspace.clone();
+    let open_task = multi_workspace.find_or_create_workspace(
+        paths,
+        key.host().cloned(),
+        Some(key),
+        move |options, window, cx| connect_with_modal(&active_workspace, options, window, cx),
+        None,
+        OpenMode::Activate,
+        None,
+        window,
+        cx,
+    );
+    cx.spawn_in(window, async move |_, cx| {
+        let result = open_task.await;
+        dismiss_connection_modal(&modal_workspace, cx);
+        result
+    })
+}
+
+/// Switches to an open workspace, connecting again if it lost its connection.
+/// Resolves to the workspace that is shown, which replaces a disconnected one.
+pub fn switch_to_workspace(
+    multi_workspace: &mut MultiWorkspace,
+    workspace: &Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut Context<MultiWorkspace>,
+) -> Task<Result<Entity<Workspace>>> {
+    if !workspace.read(cx).needs_reconnect(cx) {
+        multi_workspace.activate(workspace.clone(), None, window, cx);
+        return Task::ready(Ok(workspace.clone()));
+    }
+    let key = workspace.read(cx).project_group_key(cx);
+    let paths = PathList::new(&workspace.read(cx).root_paths(cx));
+    switch_to_project(multi_workspace, key, paths, window, cx)
 }
 
 /// Creates a [`RemoteClient`] by reusing an existing connection from the

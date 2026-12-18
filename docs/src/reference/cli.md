@@ -81,7 +81,7 @@ zed -a newfile.txt
 
 ### `-r`, `--reuse`
 
-Reuse an existing window, replacing its current workspace with the new paths:
+Open the paths as a project in an existing window, keeping its other projects open. If the window already has that project open, switch to it:
 
 ```sh
 zed -r ~/projects/different-project

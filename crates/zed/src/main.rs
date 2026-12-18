@@ -50,7 +50,7 @@ use reqwest_client::ReqwestClient;
 
 use assets::Assets;
 use project::{Project, ProjectGroupKey, trusted_worktrees};
-use recent_projects::{RemoteSettings, open_remote_project};
+use recent_projects::{RemoteOpenOutcome, RemoteSettings, open_remote_project};
 use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use session::{AppSession, Session};
 use settings::{BaseKeymap, Settings, SettingsStore, watch_config_file};
@@ -1026,7 +1026,7 @@ pub(crate) fn open_startup_request(
             .spawn({
                 let fs = app_state.fs.clone();
                 let db = cx.update(|cx| workspace::WorkspaceDb::global(cx));
-                async move |_| RequestedProject::new(fs.as_ref(), &db, &requested).await
+                async move |cx| RequestedProject::new(fs, &db, &requested, cx).await
             })
             .fuse();
         let requested = futures::select_biased! {
@@ -1217,22 +1217,33 @@ struct RequestedProject {
 }
 
 impl RequestedProject {
-    async fn new(fs: &dyn Fs, db: &workspace::WorkspaceDb, requested: &RequestedPaths) -> Self {
-        let paths = derive_paths_with_position(fs, &requested.paths)
+    async fn new(
+        fs: Arc<dyn Fs>,
+        db: &workspace::WorkspaceDb,
+        requested: &RequestedPaths,
+        cx: &mut AsyncApp,
+    ) -> Self {
+        let paths = derive_paths_with_position(fs.as_ref(), &requested.paths)
             .await
             .into_iter()
             .map(|path| path.path)
             .collect::<Vec<_>>();
-        let mut joins_restored_windows =
-            requested.reuses_windows && !db.has_workspace_for_roots(&paths);
+        let mut joins_restored_windows = requested.reuses_windows
+            && db
+                .saved_roots(&paths, &SerializedWorkspaceLocation::Local)
+                .is_none();
         for path in &paths {
             if fs.is_dir(path).await {
                 joins_restored_windows = false;
             }
         }
-        let paths = resolved_paths(fs, &paths).await;
+        let paths = workspace::local_root_plan(fs.clone(), &paths, cx)
+            .await
+            .abs_paths()
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>();
         let roots = outermost_paths(&paths);
-        let repositories = PathList::new(&repository_paths(fs, &roots).await);
+        let repositories = PathList::new(&repository_paths(fs.as_ref(), &roots).await);
         Self {
             paths,
             roots,
@@ -1334,8 +1345,9 @@ async fn restore_local_windows(
                 }
             })
         });
-        let restoring =
-            cx.update(|cx| workspace::open_saved_workspace(&saved, app_state.clone(), true, cx));
+        let restoring = cx.update(|cx| {
+            workspace::open_saved_workspace(&saved, app_state.clone(), None, true, cx)
+        });
         drop(project_created);
         let mut restoring = restoring
             .then({
@@ -1915,13 +1927,12 @@ pub(crate) async fn restore_or_create_workspace(
                     let paths = multi_workspace
                         .active_workspace
                         .paths
-                        .paths()
-                        .iter()
-                        .map(PathBuf::from)
+                        .ordered_paths()
+                        .cloned()
                         .collect::<Vec<_>>();
                     let state = multi_workspace.state.clone();
                     async {
-                        let window = open_remote_project(
+                        let outcome = open_remote_project(
                             connection_options,
                             paths,
                             app_state.clone(),
@@ -1934,13 +1945,19 @@ pub(crate) async fn restore_or_create_workspace(
                             cx,
                         )
                         .await?;
-                        workspace::apply_restored_multiworkspace_state(
-                            window,
-                            &state,
-                            app_state.fs.clone(),
-                            cx,
-                        )
-                        .await;
+                        match outcome {
+                            RemoteOpenOutcome::Opened(window)
+                            | RemoteOpenOutcome::Cancelled(window) => {
+                                workspace::apply_restored_multiworkspace_state(
+                                    window,
+                                    &state,
+                                    app_state.fs.clone(),
+                                    cx,
+                                )
+                                .await;
+                            }
+                            RemoteOpenOutcome::Failed => {}
+                        }
                         Ok::<(), anyhow::Error>(())
                     }
                     .await
@@ -1980,10 +1997,9 @@ pub(crate) async fn restore_or_create_workspace(
             }
         }
 
-        // If the user cancelled a failed remote connection at startup,
-        // open_remote_project returns Ok but removes the window, so error_count
-        // stays 0 and the toast fallback above does not trigger. Without this
-        // check, Zed would exit silently.
+        // A remote project that failed to open has told the user and closed its
+        // window, without counting as an error. Without this check, Zed would
+        // exit silently.
         if cx.update(|cx| cx.windows().is_empty()) {
             cx.update(|cx| {
                 workspace::open_new(

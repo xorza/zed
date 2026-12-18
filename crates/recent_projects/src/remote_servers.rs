@@ -49,7 +49,8 @@ use util::{
     rel_path::RelPath,
 };
 use workspace::{
-    AppState, DismissDecision, ModalView, MultiWorkspace, OpenLog, OpenOptions, Toast, Workspace,
+    AppState, DismissDecision, ModalView, MultiWorkspace, OpenLog, OpenOptions, Placement, Toast,
+    Workspace,
     notifications::{DetachAndPromptErr, NotificationId},
     open_remote_project_with_existing_connection,
 };
@@ -508,7 +509,7 @@ impl ProjectPicker {
                                     cx,
                                 )
                             });
-                            cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+                            cx.new(|cx| MultiWorkspace::with_stand_in(workspace, window, cx))
                         })
                         .await
                         .log_err()
@@ -517,7 +518,13 @@ impl ProjectPicker {
                     }?;
 
                     let items = open_remote_project_with_existing_connection(
-                        connection, project, paths, app_state, window, None, None, cx,
+                        connection,
+                        project,
+                        paths,
+                        app_state,
+                        window,
+                        Placement::Activate { source: None },
+                        cx,
                     )
                     .await
                     .log_err()
