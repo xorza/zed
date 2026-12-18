@@ -33,3 +33,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-unknown-linux-musl]
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# The musl remote server stays on the baseline CPU, as it runs on hosts whose CPU is unknown.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
