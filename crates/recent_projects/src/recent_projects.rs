@@ -16,8 +16,7 @@ use fs::Fs;
 mod wsl_picker;
 
 use remote::RemoteConnectionOptions;
-use remote_connection::switch_to_project;
-pub use remote_connection::{RemoteConnectionModal, connect};
+pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
 pub use remote_connections::{navigate_to_positions, open_remote_project};
 
 use disconnected_overlay::DisconnectedOverlay;
@@ -427,6 +426,8 @@ pub fn init(cx: &mut App) {
     });
 
     cx.observe_new(DisconnectedOverlay::register).detach();
+    cx.observe_new(DisconnectedOverlay::register_reconnects)
+        .detach();
 
     cx.on_action(|_: &OpenDevContainer, cx| {
         with_active_or_new_workspace(cx, move |workspace, window, cx| {
@@ -1086,14 +1087,51 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let key = key.clone();
                 if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
                     cx.defer(move |cx| {
-                        handle
-                            .update(cx, |multi_workspace, window, cx| {
-                                let path_list =
-                                    multi_workspace.last_active_paths_for_group(&key, cx);
-                                switch_to_project(multi_workspace, key, path_list, window, cx)
-                                    .detach_and_log_err(cx);
+                        // Try to activate an existing workspace for this project group
+                        // first, so we preserve the actual worktree paths (which may
+                        // differ from the main git worktree paths stored in the key).
+                        if let Some(workspace) = handle
+                            .update(cx, |multi_workspace, _window, cx| {
+                                multi_workspace.last_active_workspace_for_group(&key, cx)
                             })
-                            .log_err();
+                            .log_err()
+                            .flatten()
+                        {
+                            handle
+                                .update(cx, |multi_workspace, window, cx| {
+                                    multi_workspace.activate(workspace, None, window, cx);
+                                })
+                                .log_err();
+                        } else {
+                            let path_list = key.path_list().clone();
+                            let host = key.host().cloned();
+                            if let Some(task) = handle
+                                .update(cx, |multi_workspace, window, cx| {
+                                    let modal_workspace = multi_workspace.workspace().clone();
+                                    multi_workspace.find_or_create_workspace(
+                                        path_list,
+                                        host,
+                                        Some(key.clone()),
+                                        move |options, window, cx| {
+                                            connect_with_modal(
+                                                &modal_workspace,
+                                                options,
+                                                window,
+                                                cx,
+                                            )
+                                        },
+                                        None,
+                                        OpenMode::Activate,
+                                        None,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                                .log_err()
+                            {
+                                task.detach_and_log_err(cx);
+                            }
+                        }
                     });
                 }
                 cx.emit(DismissEvent);

@@ -19,9 +19,7 @@ use ui::{
     prelude::*,
 };
 use ui_input::{ERASED_EDITOR_FACTORY, ErasedEditor};
-use workspace::{
-    DismissDecision, ModalView, MultiWorkspace, OpenMode, PathList, ProjectGroupKey, Workspace,
-};
+use workspace::{DismissDecision, ModalView, Workspace};
 
 pub struct RemoteConnectionPrompt {
     connection_string: SharedString,
@@ -79,6 +77,40 @@ impl RemoteConnectionPrompt {
             is_password_prompt: false,
             is_masked: true,
         }
+    }
+
+    /// A prompt for connecting with `connection_options`.
+    pub fn for_connection(
+        connection_options: &RemoteConnectionOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (connection_string, nickname, is_wsl, is_devcontainer) = match connection_options {
+            RemoteConnectionOptions::Ssh(options) => (
+                options.connection_string(),
+                options.nickname.clone(),
+                false,
+                false,
+            ),
+            RemoteConnectionOptions::Wsl(options) => {
+                (options.distro_name.clone(), None, true, false)
+            }
+            RemoteConnectionOptions::Docker(options) => (options.name.clone(), None, false, true),
+            #[cfg(feature = "test-support")]
+            RemoteConnectionOptions::Mock(options) => {
+                (format!("mock-{}", options.id), None, false, false)
+            }
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        };
+        Self::new(
+            connection_string,
+            nickname,
+            is_wsl,
+            is_devcontainer,
+            window,
+            cx,
+        )
     }
 
     pub fn set_cancellation_tx(&mut self, tx: oneshot::Sender<()>) {
@@ -244,35 +276,9 @@ impl RemoteConnectionModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (connection_string, nickname, is_wsl, is_devcontainer) = match connection_options {
-            RemoteConnectionOptions::Ssh(options) => (
-                options.connection_string(),
-                options.nickname.clone(),
-                false,
-                false,
-            ),
-            RemoteConnectionOptions::Wsl(options) => {
-                (options.distro_name.clone(), None, true, false)
-            }
-            RemoteConnectionOptions::Docker(options) => (options.name.clone(), None, false, true),
-            #[cfg(feature = "test-support")]
-            RemoteConnectionOptions::Mock(options) => {
-                (format!("mock-{}", options.id), None, false, false)
-            }
-            #[allow(unreachable_patterns)]
-            _ => unreachable!(),
-        };
         Self {
-            prompt: cx.new(|cx| {
-                RemoteConnectionPrompt::new(
-                    connection_string,
-                    nickname,
-                    is_wsl,
-                    is_devcontainer,
-                    window,
-                    cx,
-                )
-            }),
+            prompt: cx
+                .new(|cx| RemoteConnectionPrompt::for_connection(connection_options, window, cx)),
             finished: false,
             paths,
         }
@@ -572,7 +578,7 @@ pub fn connect_with_modal(
     }
 
     workspace.update(cx, |workspace, cx| {
-        workspace.replace_modal(window, cx, |window, cx| {
+        workspace.toggle_modal(window, cx, |window, cx| {
             RemoteConnectionModal::new(&connection_options, Vec::new(), window, cx)
         });
         let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx) else {
@@ -606,53 +612,6 @@ pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut gpui::As
             }
         })
         .ok();
-}
-
-/// Switches to the workspace of the project group `key` with the roots `paths`,
-/// opening it if it isn't open or lost its connection. Connecting shows a
-/// [`RemoteConnectionModal`] on the active workspace.
-pub fn switch_to_project(
-    multi_workspace: &mut MultiWorkspace,
-    key: ProjectGroupKey,
-    paths: PathList,
-    window: &mut Window,
-    cx: &mut Context<MultiWorkspace>,
-) -> Task<Result<Entity<Workspace>>> {
-    let active_workspace = multi_workspace.workspace().clone();
-    let modal_workspace = active_workspace.clone();
-    let open_task = multi_workspace.find_or_create_workspace(
-        paths,
-        key.host().cloned(),
-        Some(key),
-        move |options, window, cx| connect_with_modal(&active_workspace, options, window, cx),
-        None,
-        OpenMode::Activate,
-        None,
-        window,
-        cx,
-    );
-    cx.spawn_in(window, async move |_, cx| {
-        let result = open_task.await;
-        dismiss_connection_modal(&modal_workspace, cx);
-        result
-    })
-}
-
-/// Switches to an open workspace, connecting again if it lost its connection.
-/// Resolves to the workspace that is shown, which replaces a disconnected one.
-pub fn switch_to_workspace(
-    multi_workspace: &mut MultiWorkspace,
-    workspace: &Entity<Workspace>,
-    window: &mut Window,
-    cx: &mut Context<MultiWorkspace>,
-) -> Task<Result<Entity<Workspace>>> {
-    if !workspace.read(cx).needs_reconnect(cx) {
-        multi_workspace.activate(workspace.clone(), None, window, cx);
-        return Task::ready(Ok(workspace.clone()));
-    }
-    let key = workspace.read(cx).project_group_key(cx);
-    let paths = PathList::new(&workspace.read(cx).root_paths(cx));
-    switch_to_project(multi_workspace, key, paths, window, cx)
 }
 
 /// Creates a [`RemoteClient`] by reusing an existing connection from the
