@@ -17,7 +17,9 @@ use remote::{
 pub use settings::SshConnection;
 use settings::{DevContainerConnection, ExtendingVec, RegisterSetting, Settings, WslConnection};
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
-use workspace::{AppState, MultiWorkspace, OpenOptions, Workspace, find_existing_workspace};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, Workspace, find_existing_workspace, remote_root_plan,
+};
 
 pub use remote_connection::{
     RemoteClientDelegate, RemoteConnectionModal, RemoteConnectionPrompt, SshConnectionHeader,
@@ -129,12 +131,16 @@ pub async fn open_remote_project(
 ) -> Result<WindowHandle<MultiWorkspace>> {
     let created_new_window = open_options.requesting_window.is_none();
 
-    let existing = find_existing_workspace(
-        &paths,
-        &open_options,
-        &ProjectHost::Remote(&connection_options),
-        cx,
-    );
+    let existing = remote_root_plan(&paths, &connection_options, cx)
+        .await
+        .and_then(|plan| {
+            find_existing_workspace(
+                &plan,
+                &open_options,
+                &ProjectHost::Remote(&connection_options),
+                cx,
+            )
+        });
 
     if let Some(existing) = existing {
         let existing_window = existing.window;
@@ -555,7 +561,22 @@ mod tests {
     use rpc::proto;
     use serde_json::json;
     use util::path;
-    use workspace::find_existing_workspace;
+    use workspace::WorkspaceOpenTarget;
+
+    async fn find_existing_remote_workspace(
+        paths: &[&str],
+        connection_options: &RemoteConnectionOptions,
+        cx: &mut AsyncApp,
+    ) -> Option<WorkspaceOpenTarget> {
+        let paths = paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let plan = remote_root_plan(&paths, connection_options, cx).await?;
+        find_existing_workspace(
+            &plan,
+            &workspace::OpenOptions::default(),
+            &ProjectHost::Remote(connection_options),
+            cx,
+        )
+    }
 
     // Each remote path style is set explicitly, so the client and remote styles differ on every
     // platform the tests run on.
@@ -632,12 +653,12 @@ mod tests {
         .unwrap();
         cx.executor().run_until_parked();
 
-        let found = find_existing_workspace(
-            &[PathBuf::from("/C:/project/src/lib.rs")],
-            &workspace::OpenOptions::default(),
-            &ProjectHost::Remote(&RemoteConnectionOptions::Ssh(host())),
+        let found = find_existing_remote_workspace(
+            &["/C:/project/src/lib.rs"],
+            &RemoteConnectionOptions::Ssh(host()),
             &mut async_cx,
-        );
+        )
+        .await;
 
         assert_eq!(found.map(|target| target.window), Some(window));
     }
@@ -988,13 +1009,8 @@ mod tests {
             })
             .unwrap();
 
-        let search_paths = vec![PathBuf::from(path!("/project/src/lib.rs"))];
-        let found = find_existing_workspace(
-            &search_paths,
-            &workspace::OpenOptions::default(),
-            &ProjectHost::Remote(&other_opts),
-            &mut async_cx,
-        );
+        let search_paths = [path!("/project/src/lib.rs")];
+        let found = find_existing_remote_workspace(&search_paths, &other_opts, &mut async_cx).await;
 
         assert!(
             found.is_none(),
@@ -1002,12 +1018,7 @@ mod tests {
         );
 
         // Verify find_existing_workspace discovers the remote workspace.
-        let found = find_existing_workspace(
-            &search_paths,
-            &workspace::OpenOptions::default(),
-            &ProjectHost::Remote(&opts),
-            &mut async_cx,
-        );
+        let found = find_existing_remote_workspace(&search_paths, &opts, &mut async_cx).await;
 
         assert!(
             found.is_some(),
@@ -1022,6 +1033,11 @@ mod tests {
             found.workspace, first_workspace,
             "find_existing_workspace should return the workspace for the requested remote"
         );
+
+        // A folder before the one it is in is a root of its own, which this workspace lacks.
+        let nested_roots = [path!("/project/src"), path!("/project")];
+        let found = find_existing_remote_workspace(&nested_roots, &opts, &mut async_cx).await;
+        assert!(found.is_none());
 
         // Second open with the same connection options should reuse the window.
         let second_paths = vec![PathBuf::from(path!("/project/src/lib.rs"))];

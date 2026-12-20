@@ -3220,6 +3220,93 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_paths_selected_together_open_as_the_outer_folder(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "other": {}, "a": { "sub": {} }, "b": { "sub": {} } }),
+            )
+            .await;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.use_system_path_prompts = Some(true);
+            });
+        });
+        let workspace::OpenResult { window, .. } =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/other"))], app_state, cx).await;
+
+        for (create_new_window, selected, window_count) in [
+            (false, [path!("/a/sub"), path!("/a")], 1),
+            (true, [path!("/b/sub"), path!("/b")], 2),
+        ] {
+            cx.dispatch_action(
+                window.into(),
+                workspace::Open {
+                    create_new_window: Some(create_new_window),
+                },
+            );
+            cx.run_until_parked();
+            cx.simulate_path_prompt_response(|_| Some(selected.map(PathBuf::from).to_vec()));
+            cx.run_until_parked();
+
+            assert_eq!(cx.windows().len(), window_count);
+            assert_eq!(active_window_roots(cx), vec![PathBuf::from(selected[1])]);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_open_paths_matches_projects_by_the_roots_they_would_get(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/"), json!({ "folder": { "sub": {} } }))
+            .await;
+        app_state
+            .fs
+            .create_symlink(path!("/link").as_ref(), path!("/folder").into())
+            .await
+            .unwrap();
+        let open = async |paths: &[&str], cx: &mut TestAppContext| {
+            let paths = paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+            let opened = cx
+                .update(|cx| open_paths(&paths, app_state.clone(), OpenOptions::default(), cx))
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            opened
+        };
+        let nested_roots = [path!("/folder/sub"), path!("/folder")].map(PathBuf::from);
+
+        // Saves a project with both folders as its roots, and closes it.
+        let nested = open(&[path!("/folder/sub"), path!("/folder")], cx).await;
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        assert_eq!(active_window_roots(cx), nested_roots);
+        nested
+            .window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        drop(nested);
+        cx.run_until_parked();
+
+        let outer = open(&[path!("/folder")], cx).await;
+        let linked = open(&[path!("/link")], cx).await;
+        assert_eq!(linked.workspace, outer.workspace);
+
+        // The open project holds both paths, but the saved one is what they name.
+        let reopened = open(&[path!("/folder"), path!("/folder/sub")], cx).await;
+        assert_ne!(reopened.workspace, outer.workspace);
+        assert_eq!(active_window_roots(cx), nested_roots);
+
+        let reused = open(&[path!("/folder"), path!("/folder/sub")], cx).await;
+        assert_eq!(reused.workspace, reopened.workspace);
+    }
+
+    #[gpui::test]
     async fn test_open_paths_action(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         app_state

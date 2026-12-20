@@ -103,6 +103,7 @@ use project::{
     debugger::{breakpoint_store::BreakpointStoreEvent, session::ThreadStatus},
     git_store::{GitStoreEvent, RepositoryEvent},
     project_settings::ProjectSettings,
+    root_plan::{KnownProjects, RootPlan, RootResolver, plan_roots},
     toolchain_store::ToolchainStoreEvent,
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
@@ -966,12 +967,15 @@ pub fn prompt_for_open_path_and_open(
     let multi_workspace_handle = window.window_handle().downcast::<MultiWorkspace>();
     cx.spawn_in(window, async move |workspace, cx| {
         let Some(OpenPathPromptResult {
-            paths,
+            mut paths,
             open_in_new_window,
         }) = paths.await.log_err().flatten()
         else {
             return;
         };
+        // A folder comes before the paths inside it, so that they join its
+        // worktree whatever order they were selected in.
+        paths.sort();
         if !open_in_new_window {
             let is_local = workspace
                 .read_with(cx, |workspace, cx| workspace.project().read(cx).is_local())
@@ -2305,10 +2309,23 @@ impl Workspace {
         open_mode: OpenMode,
         cx: &mut App,
     ) -> Task<anyhow::Result<OpenResult>> {
-        #[cfg(target_os = "windows")]
-        let wsl_path = abs_paths
-            .iter()
-            .find_map(|path| util::paths::WslPath::from_path(path));
+        let fs = app_state.fs.clone();
+        let plan = cx.spawn(async move |cx| local_root_plan(fs, &abs_paths, cx).await);
+        Self::new_local_planned(plan, app_state, requesting_window, env, init, open_mode, cx)
+    }
+
+    /// Opens a new local project with the roots of the plan. The project exists
+    /// once this returns, as session restore observes the project it creates;
+    /// only its roots wait for the plan.
+    fn new_local_planned(
+        plan: Task<RootPlan>,
+        app_state: Arc<AppState>,
+        requesting_window: Option<WindowHandle<MultiWorkspace>>,
+        env: Option<HashMap<String, String>>,
+        init: Option<Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>>,
+        open_mode: OpenMode,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<OpenResult>> {
         let project_handle = Project::local(
             app_state.client.clone(),
             app_state.managed_resources.clone(),
@@ -2323,38 +2340,22 @@ impl Workspace {
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
         cx.spawn(async move |cx| {
-            let mut paths_to_open = Vec::with_capacity(abs_paths.len());
-            for path in abs_paths.into_iter() {
-                if let Some(canonical) = app_state.fs.canonicalize(&path).await.ok() {
-                    paths_to_open.push(canonical)
-                } else {
-                    paths_to_open.push(path)
-                }
-            }
-
-            let serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
-
-            if let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths) {
-                paths_to_open = paths.ordered_paths().cloned().collect();
-            }
-
-            // Get project paths for all of the abs_paths
-            let mut project_paths: Vec<(PathBuf, Option<ProjectPath>)> =
-                Vec::with_capacity(paths_to_open.len());
-
-            for path in paths_to_open.into_iter() {
-                if let Some((_, project_entry)) = cx
-                    .update(|cx| {
-                        Workspace::project_path_for_path(project_handle.clone(), &path, true, cx)
-                    })
-                    .await
-                    .log_err()
-                {
-                    project_paths.push((path, Some(project_entry)));
-                } else {
-                    project_paths.push((path, None));
-                }
-            }
+            let plan = plan.await;
+            #[cfg(target_os = "windows")]
+            let wsl_path = plan.abs_paths().find_map(util::paths::WslPath::from_path);
+            let serialized_workspace = db.workspace_for_roots(plan.roots());
+            let opened = project_handle
+                .update(cx, |project, cx| {
+                    project
+                        .worktree_store()
+                        .update(cx, |worktree_store, cx| worktree_store.open_plan(&plan, cx))
+                })
+                .await;
+            let project_paths: Vec<(PathBuf, Option<ProjectPath>)> = plan
+                .abs_paths()
+                .zip(opened)
+                .map(|(path, opened)| (path.to_path_buf(), opened.log_err()))
+                .collect();
 
             let workspace_id = if let Some(serialized_workspace) = serialized_workspace.as_ref() {
                 serialized_workspace.id
@@ -11071,7 +11072,7 @@ pub async fn restore_multiworkspace(
             let mut fallback_handle = None;
             for key in &state.project_groups {
                 let key: ProjectGroupKey = key.clone().into();
-                let paths = key.path_list().paths().to_vec();
+                let paths = key.path_list().ordered_paths().cloned().collect();
                 match cx
                     .update(|cx| {
                         Workspace::new_local(
@@ -11136,7 +11137,7 @@ pub fn open_saved_workspace(
                 as Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>
         });
         Workspace::new_local(
-            saved.paths.paths().to_vec(),
+            saved.paths.ordered_paths().cloned().collect(),
             app_state,
             None,
             None,
@@ -11172,7 +11173,7 @@ pub async fn apply_restored_multiworkspace_state(
                 continue;
             }
             let mut resolved_paths = Vec::new();
-            for path in key.path_list().paths() {
+            for path in key.path_list().ordered_paths() {
                 if key.host().is_none()
                     && let Some(common_dir) =
                         project::discover_root_repo_common_dir(path, fs.as_ref()).await
@@ -11757,29 +11758,87 @@ fn preferred_workspace_target(
     }
 }
 
-/// `ssh://` URL paths arrive unconverted, because each remote has its own path style. Every
-/// candidate converts its own copy, so the caller's paths reach a fresh connection unchanged.
-fn paths_for_candidate<'a>(
-    abs_paths: &'a [impl AsRef<Path>],
-    host: &ProjectHost<'_>,
-    path_style: PathStyle,
-) -> Vec<&'a Path> {
-    abs_paths
+/// Plans opening the paths in a new local project.
+pub async fn local_root_plan(fs: Arc<dyn Fs>, paths: &[PathBuf], cx: &mut AsyncApp) -> RootPlan {
+    let known = cx.update(|cx| KnownWorkspaces::new(&ProjectHost::Local, cx));
+    plan_roots(&RootResolver::Local(fs), PathStyle::local(), paths, &known).await
+}
+
+/// Plans opening the paths, as typed, on a remote host. `None` when no open
+/// workspace is on it, so that none can match.
+pub async fn remote_root_plan(
+    paths: &[PathBuf],
+    connection_options: &RemoteConnectionOptions,
+    cx: &mut AsyncApp,
+) -> Option<RootPlan> {
+    let host = ProjectHost::Remote(connection_options);
+    let (path_style, known) = cx.update(|cx| {
+        let workspace = workspaces_on_host(&host, cx).into_iter().next()?;
+        Some((
+            workspace.read(cx).path_style(cx),
+            KnownWorkspaces::new(&host, cx),
+        ))
+    })?;
+    // `ssh://` URL paths arrive unconverted, because each remote has its own path style.
+    let paths = paths
         .iter()
-        .map(|path| {
-            let path = path.as_ref();
-            match (host, path.to_str()) {
-                (ProjectHost::Remote(_), Some(url_path)) => {
-                    Path::new(util::paths::url_path_to_path(url_path, path_style))
-                }
-                _ => path,
-            }
+        .map(|path| match path.to_str() {
+            Some(url_path) => PathBuf::from(util::paths::url_path_to_path(url_path, path_style)),
+            None => path.clone(),
         })
+        .collect::<Vec<_>>();
+    Some(plan_roots(&RootResolver::AsTyped, path_style, &paths, &known).await)
+}
+
+fn workspaces_on_host(host: &ProjectHost<'_>, cx: &App) -> Vec<Entity<Workspace>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>()?.read(cx).ok())
+        .flat_map(|multi_workspace| multi_workspace.workspaces())
+        .filter(|workspace| matches_requested_host(workspace.read(cx).project.read(cx), host, cx))
+        .cloned()
         .collect()
 }
 
+/// The workspaces on a host that are open or saved, each with its roots as it
+/// has them.
+struct KnownWorkspaces {
+    open: Vec<PathList>,
+    /// `None` for a remote host, whose workspaces are saved by where their
+    /// paths lead, which only the host can tell.
+    saved: Option<WorkspaceDb>,
+}
+
+impl KnownWorkspaces {
+    fn new(host: &ProjectHost<'_>, cx: &App) -> Self {
+        Self {
+            open: workspaces_on_host(host, cx)
+                .into_iter()
+                .map(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)))
+                .collect(),
+            saved: match host {
+                ProjectHost::Local => Some(WorkspaceDb::global(cx)),
+                ProjectHost::Remote(_) => None,
+            },
+        }
+    }
+}
+
+impl KnownProjects for KnownWorkspaces {
+    fn open_with_roots(&self, roots: &PathList) -> Option<PathList> {
+        self.open.iter().find(|open| *open == roots).cloned()
+    }
+
+    fn with_roots(&self, roots: &PathList) -> Option<PathList> {
+        self.open_with_roots(roots).or_else(|| {
+            let saved = self.saved.as_ref()?.workspace_for_roots(roots.paths())?;
+            Some(saved.paths)
+        })
+    }
+}
+
 pub fn find_existing_workspace(
-    abs_paths: &[impl AsRef<Path>],
+    plan: &RootPlan,
     open_options: &OpenOptions,
     host: &ProjectHost<'_>,
     cx: &mut AsyncApp,
@@ -11788,6 +11847,10 @@ pub fn find_existing_workspace(
         let mut existing = None;
         let mut best_match = None;
         let active_window = cx.active_window();
+        let abs_paths = plan.abs_paths().collect::<Vec<_>>();
+        // A project with only the outer of two nested roots holds every path,
+        // but it is another project.
+        let nested_roots = plan.roots_nest().then(|| PathList::new(plan.roots()));
 
         if open_options.workspace_matching != WorkspaceMatching::None {
             for window in cx
@@ -11809,17 +11872,22 @@ pub fn find_existing_workspace(
                             continue;
                         }
 
-                        let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
                         let visibility = match open_options.workspace_matching {
                             WorkspaceMatching::None => None,
                             WorkspaceMatching::MatchExact => {
-                                project.visibility_for_paths(&paths, true, cx)
+                                if nested_roots.as_ref().is_none_or(|roots| {
+                                    *roots == PathList::new(&workspace_ref.root_paths(cx))
+                                }) {
+                                    project.visibility_for_paths(&abs_paths, true, cx)
+                                } else {
+                                    None
+                                }
                             }
                             WorkspaceMatching::MatchSubpaths => {
-                                project.visibility_for_subpaths(&paths, cx)
+                                project.visibility_for_subpaths(&abs_paths, cx)
                             }
                             WorkspaceMatching::MatchSubdirectory => {
-                                project.visibility_for_paths(&paths, false, cx)
+                                project.visibility_for_paths(&abs_paths, false, cx)
                             }
                         };
 
@@ -11847,9 +11915,8 @@ pub fn find_existing_workspace(
                 let workspace = target.workspace.read(cx);
                 let project = workspace.project.read(cx);
                 let path_style = workspace.path_style(cx);
-                let paths = paths_for_candidate(abs_paths, host, path_style);
 
-                !paths.iter().any(|path| {
+                !abs_paths.iter().any(|path| {
                     let path = util::paths::SanitizedPath::new(path);
 
                     project
@@ -11884,7 +11951,9 @@ pub fn find_existing_workspace(
 pub enum WorkspaceMatching {
     /// Always open a new workspace. No matching against existing worktrees.
     None,
-    /// Match paths against existing worktree roots and files within them.
+    /// Match paths against existing worktree roots and files within them. Roots
+    /// that lie inside one another, as a saved project or the order of the
+    /// paths gives them, only match a workspace with all of them.
     #[default]
     MatchExact,
     /// Match files and directories inside existing worktrees, excluding the
@@ -12060,8 +12129,9 @@ pub fn open_paths(
     let abs_paths = abs_paths.to_vec();
 
     cx.spawn(async move |cx| {
+        let plan = local_root_plan(app_state.fs.clone(), &abs_paths, cx).await;
         let mut reuse_target =
-            find_existing_workspace(&abs_paths, &open_options, &ProjectHost::Local, cx);
+            find_existing_workspace(&plan, &open_options, &ProjectHost::Local, cx);
 
         let mut creation_window = open_options.requesting_window;
 
@@ -12145,7 +12215,7 @@ pub fn open_paths(
                             workspace.set_open_in_dev_container(true);
                         }
                         workspace.open_paths(
-                            abs_paths,
+                            plan.abs_paths().map(Path::to_path_buf).collect(),
                             OpenOptions {
                                 visible: Some(open_visible),
                                 ..Default::default()
@@ -12191,8 +12261,8 @@ pub fn open_paths(
             };
             let result = cx
                 .update(move |cx| {
-                    Workspace::new_local(
-                        abs_paths,
+                    Workspace::new_local_planned(
+                        Task::ready(plan),
                         app_state.clone(),
                         creation_window,
                         open_options.env,

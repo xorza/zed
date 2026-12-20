@@ -1884,3 +1884,96 @@ async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut T
         );
     });
 }
+
+/// A window without a project, beside a folder that holds another one.
+async fn open_window_for_nested_roots(
+    app_state: &Arc<AppState>,
+    cx: &mut TestAppContext,
+) -> WindowHandle<MultiWorkspace> {
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/"), json!({ "folder": { "sub": {} } }))
+        .await;
+    let opened = cx
+        .update(|cx| {
+            Workspace::new_local(
+                Vec::new(),
+                app_state.clone(),
+                None,
+                None,
+                None,
+                OpenMode::Activate,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    opened.window
+}
+
+// A folder inside another one is only a root when it is opened first.
+#[gpui::test]
+async fn test_created_workspace_keeps_the_order_of_nested_roots(cx: &mut TestAppContext) {
+    init_test(cx);
+    let app_state = cx.update(AppState::test);
+    let window = open_window_for_nested_roots(&app_state, cx).await;
+    let roots = [path!("/folder/sub"), path!("/folder")].map(PathBuf::from);
+    let workspace = window
+        .update(cx, |multi_workspace, window, cx| {
+            multi_workspace.find_or_create_local_workspace(
+                PathList::new(&roots),
+                None,
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+
+    let root_paths = workspace.read_with(cx, |workspace, cx| workspace.root_paths(cx));
+    assert_eq!(root_paths, roots.map(|root| Arc::from(root.as_path())));
+}
+
+#[gpui::test]
+async fn test_restored_project_group_keeps_the_order_of_nested_roots(cx: &mut TestAppContext) {
+    init_test(cx);
+    let app_state = cx.update(AppState::test);
+    let window = open_window_for_nested_roots(&app_state, cx).await;
+    let roots = [path!("/folder/sub"), path!("/folder")].map(PathBuf::from);
+    let state = MultiWorkspaceState {
+        project_groups: vec![SerializedProjectGroup::from_group(
+            &ProjectGroupKey::new(None, PathList::new(&roots)),
+            true,
+        )],
+        ..Default::default()
+    };
+
+    crate::apply_restored_multiworkspace_state(
+        window,
+        &state,
+        app_state.fs.clone(),
+        &mut cx.to_async(),
+    )
+    .await;
+
+    let restored = window
+        .read_with(cx, |multi_workspace, _| {
+            multi_workspace.project_group_keys()
+        })
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        restored[0]
+            .path_list()
+            .ordered_paths()
+            .cloned()
+            .collect::<Vec<_>>(),
+        roots
+    );
+}
