@@ -257,8 +257,14 @@ impl sum_tree::Summary for DiffHunkSummary {
 
     fn zero(buffer: &text::BufferSnapshot) -> Self {
         DiffHunkSummary {
-            buffer_range: Anchor::min_min_range_for_buffer(buffer.remote_id()),
-            diff_base_byte_range: 0..0,
+            // Inverted, so that adding a hunk yields that hunk's own range. A start at the
+            // beginning would stay there, and no subtree after a queried range could be skipped.
+            buffer_range: Anchor::max_for_buffer(buffer.remote_id())
+                ..Anchor::min_for_buffer(buffer.remote_id()),
+            diff_base_byte_range: Range {
+                start: usize::MAX,
+                end: 0,
+            },
             added_rows: 0,
             removed_rows: 0,
         }
@@ -287,12 +293,8 @@ impl sum_tree::Summary for DiffHunkSummary {
 
 impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for Anchor {
     fn cmp(&self, cursor_location: &DiffHunkSummary, buffer: &text::BufferSnapshot) -> Ordering {
-        if self
-            .cmp(&cursor_location.buffer_range.start, buffer)
-            .is_lt()
-        {
-            Ordering::Less
-        } else if self.cmp(&cursor_location.buffer_range.end, buffer).is_gt() {
+        // A cursor's location covers everything before it, including the text before the first hunk.
+        if self.cmp(&cursor_location.buffer_range.end, buffer).is_gt() {
             Ordering::Greater
         } else {
             Ordering::Equal
@@ -302,9 +304,8 @@ impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for Anchor {
 
 impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for usize {
     fn cmp(&self, cursor_location: &DiffHunkSummary, _cx: &text::BufferSnapshot) -> Ordering {
-        if *self < cursor_location.diff_base_byte_range.start {
-            Ordering::Less
-        } else if *self > cursor_location.diff_base_byte_range.end {
+        // A cursor's location covers everything before it, including the text before the first hunk.
+        if *self > cursor_location.diff_base_byte_range.end {
             Ordering::Greater
         } else {
             Ordering::Equal
@@ -1088,12 +1089,7 @@ impl BufferDiffSnapshot {
                 let mut secondary_status = DiffHunkSecondaryStatus::NoSecondaryHunk;
 
                 let mut has_pending = false;
-                if start_anchor
-                    .cmp(&pending_hunks_cursor.start().buffer_range.start, buffer)
-                    .is_gt()
-                {
-                    pending_hunks_cursor.seek_forward(&start_anchor, Bias::Left);
-                }
+                pending_hunks_cursor.seek_forward(&start_anchor, Bias::Left);
 
                 if let Some(pending_hunk) = pending_hunks_cursor.item() {
                     let mut pending_range = pending_hunk.buffer_range.to_point(buffer);
@@ -1123,12 +1119,7 @@ impl BufferDiffSnapshot {
                 }
 
                 if let (Some(secondary_cursor), false) = (secondary_cursor.as_mut(), has_pending) {
-                    if start_anchor
-                        .cmp(&secondary_cursor.start().buffer_range.start, buffer)
-                        .is_gt()
-                    {
-                        secondary_cursor.seek_forward(&start_anchor, Bias::Left);
-                    }
+                    secondary_cursor.seek_forward(&start_anchor, Bias::Left);
 
                     if let Some(secondary_hunk) = secondary_cursor.item() {
                         let mut secondary_range = secondary_hunk.buffer_range.to_point(buffer);
@@ -2675,6 +2666,57 @@ mod tests {
                 (9..10, "six\n", "SIXTEEN\n", DiffHunkStatus::modified_none()),
                 (12..13, "", "WORLD\n", DiffHunkStatus::added_none()),
             ],
+        );
+    }
+
+    #[gpui::test]
+    async fn test_hunk_summary_covers_only_its_hunks(cx: &mut TestAppContext) {
+        const HUNK_COUNT: usize = 200;
+
+        // Each "old\n" (4 bytes) becomes "new\n", and each hunk is preceded by "same\n" (5 bytes).
+        let base_text = "same\nold\n".repeat(HUNK_COUNT) + "same\n";
+        let buffer_text = "same\nnew\n".repeat(HUNK_COUNT) + "same\n";
+        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), buffer_text);
+        let diff = BufferDiffSnapshot::new_sync(buffer.snapshot(), base_text, cx);
+
+        let summary = diff.hunks.summary();
+        // The first hunk starts after one "same\n", and the last one ends before the final one.
+        let hunks_range = 5..9 * HUNK_COUNT;
+        assert_eq!(summary.buffer_range.to_offset(&buffer), hunks_range);
+        assert_eq!(summary.diff_base_byte_range, hunks_range);
+
+        for index in [0, 1, HUNK_COUNT / 2, HUNK_COUNT - 1] {
+            let hunk_range = 9 * index + 5..9 * index + 9;
+            let anchor_range =
+                buffer.anchor_before(hunk_range.start)..buffer.anchor_before(hunk_range.end);
+            let by_buffer_range = diff
+                .hunks_intersecting_range(anchor_range, &buffer)
+                .map(|hunk| hunk.buffer_range.to_offset(&buffer))
+                .collect::<Vec<_>>();
+            let by_base_text_range = diff
+                .hunks_intersecting_base_text_range(hunk_range.clone(), &buffer)
+                .map(|hunk| hunk.diff_base_byte_range)
+                .collect::<Vec<_>>();
+            assert_eq!(by_buffer_range, std::slice::from_ref(&hunk_range));
+            assert_eq!(by_base_text_range, [hunk_range]);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_deletion_at_buffer_start_is_found_before_other_hunks(cx: &mut TestAppContext) {
+        const HUNK_COUNT: usize = 200;
+
+        let base_text = "deleted\n".to_string() + &"same\nold\n".repeat(HUNK_COUNT);
+        let buffer_text = "same\nnew\n".repeat(HUNK_COUNT);
+        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), buffer_text);
+        let diff = BufferDiffSnapshot::new_sync(buffer.snapshot(), base_text, cx);
+
+        let deletion = Anchor::min_min_range_for_buffer(buffer.remote_id());
+        assert_eq!(
+            diff.hunks_intersecting_range(deletion.clone(), &buffer)
+                .map(|hunk| (hunk.buffer_range, hunk.diff_base_byte_range))
+                .collect::<Vec<_>>(),
+            [(deletion, 0..8)]
         );
     }
 
