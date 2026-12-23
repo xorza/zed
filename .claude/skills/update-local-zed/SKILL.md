@@ -31,8 +31,8 @@ fine, since the build is local.
 
 - **Target newer than the newest local branch:** go through every step below.
 - **Same version, but the installed build is behind that branch:** an earlier
-  run did not finish, or a fix was added since. Switch to the branch and go on from Verify, or
-  from Branch if a cherry-pick is still in progress.
+  run did not finish, or a fix was added since. Switch to the branch and go on
+  from Verify, or from Branch if a cherry-pick is still in progress.
 - **Same version and the installed build matches the branch:** say it is up to
   date and stop.
 
