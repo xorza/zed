@@ -621,7 +621,7 @@ impl RecentProjects {
                 .unwrap_or_default();
             this.update_in(cx, move |this, window, cx| {
                 this.picker.update(cx, move |picker, cx| {
-                    picker.delegate.set_workspaces(workspaces);
+                    picker.delegate.set_workspaces(workspaces, cx);
                     picker.update_matches(picker.query(cx), window, cx)
                 })
             })
@@ -840,7 +840,8 @@ impl RecentProjectsDelegate {
         }
     }
 
-    pub fn set_workspaces(&mut self, workspaces: Vec<RecentWorkspace>) {
+    pub fn set_workspaces(&mut self, mut workspaces: Vec<RecentWorkspace>, cx: &App) {
+        RemoteSettings::get_global(cx).fill_recent_workspaces_from_settings(&mut workspaces);
         self.workspaces = workspaces;
     }
 
@@ -2249,7 +2250,7 @@ impl RecentProjectsDelegate {
                             );
                     }
                 }
-                SerializedWorkspaceLocation::Remote(mut connection) => {
+                SerializedWorkspaceLocation::Remote(connection) => {
                     let app_state = workspace.app_state().clone();
                     let replace_window = if replace_current_window {
                         window.window_handle().downcast::<MultiWorkspace>()
@@ -2259,10 +2260,6 @@ impl RecentProjectsDelegate {
                     let open_options = OpenOptions {
                         requesting_window: replace_window,
                         ..Default::default()
-                    };
-                    if let RemoteConnectionOptions::Ssh(connection) = &mut connection {
-                        RemoteSettings::get_global(cx)
-                            .fill_connection_options_from_settings(connection);
                     };
                     let paths = candidate_workspace_paths
                         .ordered_paths()
@@ -2367,7 +2364,7 @@ impl RecentProjectsDelegate {
         cx: &mut Context<Picker<Self>>,
     ) {
         let prefer_previous = picker.is_scrolled_to_end() == Some(true);
-        picker.delegate.set_workspaces(workspaces);
+        picker.delegate.set_workspaces(workspaces, cx);
         picker.delegate.snap_selection_to_first_non_header_match = false;
         picker.update_matches_with_options(
             picker.query(cx),
@@ -2679,7 +2676,7 @@ mod tests {
                 ],
                 ProjectPickerStyle::Modal,
             );
-            delegate.set_workspaces(recent_workspaces());
+            delegate.set_workspaces(recent_workspaces(), cx);
             Picker::list(delegate, window, cx)
                 .list_measure_all()
                 .show_scrollbar(true)
@@ -2811,6 +2808,102 @@ mod tests {
                 IconName::Server
             );
         });
+    }
+
+    #[gpui::test]
+    fn recent_ssh_projects_take_connection_options_from_settings(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.remote.ssh_connections = Some(vec![
+                        settings::SshConnection {
+                            host: "10.0.0.1".into(),
+                            username: Some("me".into()),
+                            port: Some(22),
+                            nickname: Some("workstation".into()),
+                            args: vec!["-v".into()],
+                            upload_binary_over_ssh: Some(true),
+                            connection_timeout: Some(30),
+                            ..Default::default()
+                        },
+                        settings::SshConnection {
+                            host: "10.0.0.2".into(),
+                            ..Default::default()
+                        },
+                    ]);
+                });
+            });
+        });
+
+        let saved_connections = [
+            ("10.0.0.1", Some("me"), Some(22)),
+            ("10.0.0.1", Some("me"), Some(23)),
+            ("10.0.0.1", None, Some(22)),
+            ("10.0.0.2", None, None),
+            ("10.0.0.3", None, None),
+        ];
+        let workspaces = saved_connections
+            .into_iter()
+            .enumerate()
+            .map(|(index, (host, username, port))| RecentWorkspace {
+                location: SerializedWorkspaceLocation::Remote(RemoteConnectionOptions::Ssh(
+                    remote::SshConnectionOptions {
+                        host: host.into(),
+                        username: username.map(Into::into),
+                        port,
+                        ..Default::default()
+                    },
+                )),
+                ..recent_workspace(index)
+            })
+            .collect();
+
+        let mut delegate = RecentProjectsDelegate::new(
+            WeakEntity::new_invalid(),
+            false,
+            cx.update(|cx| cx.focus_handle()),
+            Vec::new(),
+            Vec::new(),
+            ProjectPickerStyle::Popover,
+        );
+        cx.update(|cx| delegate.set_workspaces(workspaces, cx));
+
+        let connections = delegate
+            .workspaces
+            .iter()
+            .map(|workspace| match &workspace.location {
+                SerializedWorkspaceLocation::Remote(options) => options,
+                SerializedWorkspaceLocation::Local => panic!("expected a remote workspace"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            connections
+                .iter()
+                .map(|options| options.display_name())
+                .collect::<Vec<_>>(),
+            [
+                "workstation",
+                "10.0.0.1",
+                "10.0.0.1",
+                "10.0.0.2",
+                "10.0.0.3"
+            ]
+        );
+        assert_eq!(
+            connections[0],
+            &RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+                host: "10.0.0.1".into(),
+                username: Some("me".into()),
+                port: Some(22),
+                password: None,
+                args: Some(vec!["-v".into()]),
+                port_forwards: None,
+                connection_timeout: Some(30),
+                nickname: Some("workstation".into()),
+                upload_binary_over_ssh: true,
+            })
+        );
     }
 
     #[gpui::test]
