@@ -1632,14 +1632,12 @@ impl GitStore {
         // let the patch drop earlier edits the region covers even where the raw
         // diff is empty (re-staging a hunk that is staged on disk but
         // optimistically unstaged).
+        let index_footprints = unstaged_snapshot
+            .base_text_ranges_for_buffer_ranges(&worktree_ranges, &buffer_snapshot);
         let mut unstaged_hunks = Vec::new();
-        let mut index_footprints = Vec::new();
         for range in &worktree_ranges {
             unstaged_hunks.extend(
                 unstaged_snapshot.raw_hunks_intersecting_range(range.clone(), &buffer_snapshot),
-            );
-            index_footprints.push(
-                unstaged_snapshot.base_text_range_for_buffer_range(range.clone(), &buffer_snapshot),
             );
         }
         unstaged_hunks.sort_by_key(|hunk| hunk.buffer_range.start.to_offset(&buffer_snapshot));

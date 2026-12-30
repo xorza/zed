@@ -2865,10 +2865,10 @@ impl Editor {
             };
 
             let buffer_diff_snapshot = buffer_diff.read(cx).snapshot(cx);
-            let start = buffer_diff_snapshot
-                .buffer_point_to_base_text_point(buffer_range.start, &buffer_snapshot);
-            let end = buffer_diff_snapshot
-                .buffer_point_to_base_text_point(buffer_range.end, &buffer_snapshot);
+            let patch = buffer_diff_snapshot
+                .patch_for_buffer_range(buffer_range.start..=buffer_range.end, buffer_snapshot);
+            let start = patch.old_to_new(buffer_range.start);
+            let end = patch.old_to_new(buffer_range.end);
 
             Some((buffer, start.row..end.row))
         });

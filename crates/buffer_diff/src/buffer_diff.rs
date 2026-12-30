@@ -406,26 +406,42 @@ impl BufferDiffSnapshot {
             })
     }
 
-    /// Maps a range in this diff's main buffer to the range it covers in the
+    /// Maps ranges in this diff's main buffer to the ranges they cover in the
     /// base text, expanding to whole hunks wherever the range endpoints fall
     /// inside or touch a hunk (`edit_for_old_position` is inclusive on both
     /// boundaries, matching `raw_hunks_intersecting_range`). Used by the
     /// index-write path to compute the index-coordinate footprint of a staging
     /// operation; like the raw hunks, the mapping ignores optimistic pending
     /// hunks.
-    pub fn base_text_range_for_buffer_range(
+    pub fn base_text_ranges_for_buffer_ranges(
         &self,
-        range: Range<Anchor>,
+        ranges: &[Range<Anchor>],
         buffer: &text::BufferSnapshot,
-    ) -> Range<usize> {
-        let point_range = range.to_point(buffer);
-        let patch = self.patch_for_buffer_range(point_range.start..=point_range.end, buffer);
-        let start_point = patch.edit_for_old_position(point_range.start).new.start;
-        let end_point = patch.edit_for_old_position(point_range.end).new.end;
+    ) -> Vec<Range<usize>> {
+        let point_ranges = ranges
+            .iter()
+            .map(|range| range.to_point(buffer))
+            .collect::<Vec<_>>();
+        let Some((start, end)) = point_ranges
+            .iter()
+            .map(|range| range.start)
+            .min()
+            .zip(point_ranges.iter().map(|range| range.end).max())
+        else {
+            return Vec::new();
+        };
+        let patch = self.patch_for_buffer_range(start..=end, buffer);
         let base_text = self.base_text();
-        let start = base_text.point_to_offset(start_point.min(base_text.max_point()));
-        let end = base_text.point_to_offset(end_point.min(base_text.max_point()));
-        start.min(end)..end
+        point_ranges
+            .into_iter()
+            .map(|range| {
+                let start_point = patch.edit_for_old_position(range.start).new.start;
+                let end_point = patch.edit_for_old_position(range.end).new.end;
+                let start = base_text.point_to_offset(start_point.min(base_text.max_point()));
+                let end = base_text.point_to_offset(end_point.min(base_text.max_point()));
+                start.min(end)..end
+            })
+            .collect()
     }
 
     pub fn hunks_intersecting_range_rev<'a>(
@@ -565,6 +581,9 @@ impl BufferDiffSnapshot {
     ///
     /// The returned patch is guaranteed to be accurate for all main buffer points in the provided range,
     /// but not necessarily for points outside that range.
+    ///
+    /// Building it takes time proportional to the edits since the diff was computed, so callers
+    /// that map several points build one patch for all of them.
     pub fn patch_for_buffer_range<'a>(
         &'a self,
         range: RangeInclusive<Point>,
@@ -682,6 +701,9 @@ impl BufferDiffSnapshot {
     ///
     /// The returned patch is guaranteed to be accurate for all base text points in the provided range,
     /// but not necessarily for points outside that range.
+    ///
+    /// Building it takes time proportional to the edits since the diff was computed, so callers
+    /// that map several points build one patch for all of them.
     pub fn patch_for_base_text_range<'a>(
         &'a self,
         range: RangeInclusive<Point>,
@@ -787,44 +809,6 @@ impl BufferDiffSnapshot {
         let hunk_patch = Patch::new(hunk_edits);
 
         hunk_patch.compose(buffer.edits_since::<Point>(original_snapshot.version()))
-    }
-
-    pub fn buffer_point_to_base_text_range(
-        &self,
-        point: Point,
-        buffer: &text::BufferSnapshot,
-    ) -> Range<Point> {
-        let patch = self.patch_for_buffer_range(point..=point, buffer);
-        let edit = patch.edit_for_old_position(point);
-        edit.new
-    }
-
-    pub fn buffer_point_to_base_text_point(
-        &self,
-        point: Point,
-        buffer: &text::BufferSnapshot,
-    ) -> Point {
-        let patch = self.patch_for_buffer_range(point..=point, buffer);
-        let edit = patch.edit_for_old_position(point);
-        if point == edit.old.end {
-            edit.new.end
-        } else {
-            edit.new.start
-        }
-    }
-
-    pub fn base_text_point_to_buffer_point(
-        &self,
-        point: Point,
-        buffer: &text::BufferSnapshot,
-    ) -> Point {
-        let patch = self.patch_for_base_text_range(point..=point, buffer);
-        let edit = patch.edit_for_old_position(point);
-        if point == edit.old.end {
-            edit.new.end
-        } else {
-            edit.new.start
-        }
     }
 }
 
@@ -4393,6 +4377,27 @@ mod tests {
             }
         }
 
+        let anchor_ranges = (0..test_count)
+            .map(|_| {
+                let range = random_range_in_text(rng, &buffer_lines);
+                buffer_snapshot.anchor_before(*range.start())
+                    ..buffer_snapshot.anchor_after(*range.end())
+            })
+            .collect::<Vec<_>>();
+        let separate_ranges = anchor_ranges
+            .iter()
+            .flat_map(|range| {
+                diff.base_text_ranges_for_buffer_ranges(
+                    std::slice::from_ref(range),
+                    &buffer_snapshot,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            diff.base_text_ranges_for_buffer_ranges(&anchor_ranges, &buffer_snapshot),
+            separate_ranges
+        );
+
         for _ in 0..test_count {
             let range = random_range_in_text(rng, &base_lines);
             let points = points_in_range(&range, &base_lines);
@@ -4440,7 +4445,6 @@ mod tests {
         cx.run_until_parked();
 
         let snapshot = diff.update(cx, |diff, cx| diff.snapshot(cx));
-        snapshot.buffer_point_to_base_text_range(Point::new(0, 0), &buffer_snapshot);
-        snapshot.buffer_point_to_base_text_range(Point::new(1, 0), &buffer_snapshot);
+        snapshot.patch_for_buffer_range(Point::new(0, 0)..=Point::new(1, 0), &buffer_snapshot);
     }
 }

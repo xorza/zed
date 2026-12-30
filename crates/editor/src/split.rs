@@ -1,9 +1,6 @@
-use std::{
-    ops::{Range, RangeInclusive},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
-use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus};
+use buffer_diff::{BufferDiff, DiffHunkStatus};
 use collections::HashMap;
 
 use fs::Fs;
@@ -15,7 +12,7 @@ use gpui::{
 use language::{Buffer, Capability, HighlightedText};
 use multi_buffer::{
     Anchor, AnchorRangeExt as _, BufferOffset, ExcerptRange, ExpandExcerptDirection, MultiBuffer,
-    MultiBufferPoint, MultiBufferSnapshot, PathKey,
+    MultiBufferPoint, MultiBufferSnapshot, PathKey, ToPoint as _,
 };
 use project::Project;
 use rope::Point;
@@ -42,45 +39,244 @@ use crate::{
 };
 use zed_actions::{OpenSettingsAt, assistant::InlineAssist};
 
-pub(crate) fn patches_for_lhs_range(
-    rhs_snapshot: &MultiBufferSnapshot,
-    lhs_snapshot: &MultiBufferSnapshot,
-    lhs_bounds: Range<MultiBufferPoint>,
-) -> Vec<CompanionExcerptPatch> {
-    patches_for_range(
-        lhs_snapshot,
-        rhs_snapshot,
-        lhs_bounds,
-        |diff, range, buffer| diff.patch_for_base_text_range(range, buffer),
-    )
+/// Maps positions on one side of a split diff to the other side.
+///
+/// Mapping a buffer takes time proportional to its hunks and to its edits since the diff was
+/// computed. The result is kept, so a loop over positions shares one `CompanionPatches`.
+pub(crate) struct CompanionPatches<'a> {
+    source_side: SplitSide,
+    source_snapshot: &'a MultiBufferSnapshot,
+    target_snapshot: &'a MultiBufferSnapshot,
+    buffers: HashMap<BufferId, BufferPatches>,
 }
 
-pub(crate) fn patches_for_rhs_range(
-    lhs_snapshot: &MultiBufferSnapshot,
-    rhs_snapshot: &MultiBufferSnapshot,
-    rhs_bounds: Range<MultiBufferPoint>,
-) -> Vec<CompanionExcerptPatch> {
-    patches_for_range(
-        rhs_snapshot,
-        lhs_snapshot,
-        rhs_bounds,
-        |diff, range, buffer| diff.patch_for_buffer_range(range, buffer),
-    )
+struct BufferPatches {
+    /// Keyed by where the excerpt starts in the source multibuffer.
+    excerpts: BTreeMap<MultiBufferPoint, CompanionExcerptPatch>,
+    /// How many excerpts to build at the next missing one, or `None` once all are built.
+    ///
+    /// It doubles with each build. A small edit then builds only the excerpts it needs, while a
+    /// loop over all of them makes few builds, in any order.
+    next_build_count: Option<usize>,
 }
 
+impl BufferPatches {
+    const COMPLETE_AND_EMPTY: Self = Self {
+        excerpts: BTreeMap::new(),
+        next_build_count: None,
+    };
+}
+
+/// The part of a source range that lies in one excerpt.
+pub(crate) struct CompanionEdit<'a> {
+    pub(crate) excerpt: &'a CompanionExcerptPatch,
+    pub(crate) edited_range: Range<MultiBufferPoint>,
+}
+
+type BufferExcerpt<'a> = (
+    &'a language::BufferSnapshot,
+    Range<BufferOffset>,
+    ExcerptRange<text::Anchor>,
+);
+
+impl<'a> CompanionPatches<'a> {
+    pub(crate) fn new(
+        source_side: SplitSide,
+        source_snapshot: &'a MultiBufferSnapshot,
+        target_snapshot: &'a MultiBufferSnapshot,
+    ) -> Self {
+        Self {
+            source_side,
+            source_snapshot,
+            target_snapshot,
+            buffers: HashMap::default(),
+        }
+    }
+
+    pub(crate) fn source_snapshot(&self) -> &'a MultiBufferSnapshot {
+        self.source_snapshot
+    }
+
+    pub(crate) fn target_snapshot(&self) -> &'a MultiBufferSnapshot {
+        self.target_snapshot
+    }
+
+    /// Returns the target range for a source point: all of a hunk if the point touches one, else an
+    /// empty range.
+    pub(crate) fn convert_point(&mut self, point: MultiBufferPoint) -> Range<MultiBufferPoint> {
+        let Some(edit) = self.edits_in_range(point..point).into_iter().next() else {
+            let target_end = self.target_snapshot.max_point();
+            if cfg!(any(test, debug_assertions)) {
+                assert_eq!(
+                    target_end,
+                    Point::zero(),
+                    "a point has no excerpt only if the multibuffer is empty"
+                );
+            }
+            return Point::zero()..target_end;
+        };
+        edit.excerpt.patch.edit_for_old_position(point).new
+    }
+
+    pub(crate) fn edits_in_range(
+        &mut self,
+        source_range: Range<MultiBufferPoint>,
+    ) -> Vec<CompanionEdit<'_>> {
+        let buffer_excerpts = self.source_snapshot.range_to_buffer_ranges(source_range);
+        for excerpts in buffer_excerpts
+            .chunk_by(|(left, ..), (right, ..)| left.remote_id() == right.remote_id())
+        {
+            self.build_missing_patches(excerpts);
+        }
+
+        let this = &*self;
+        buffer_excerpts
+            .into_iter()
+            .filter_map(|(buffer_snapshot, edited_range, excerpt_range)| {
+                let excerpt = this.excerpt_patch(&excerpt_range)?;
+                let excerpt_start = excerpt.source_excerpt_range.start;
+                let context_start = excerpt_range.context.start.to_point(buffer_snapshot);
+                let edited_range = edited_range.to_point(buffer_snapshot);
+                Some(CompanionEdit {
+                    excerpt,
+                    edited_range: excerpt_start + (edited_range.start - context_start)
+                        ..excerpt_start + (edited_range.end - context_start),
+                })
+            })
+            .collect()
+    }
+
+    fn excerpt_patch(
+        &self,
+        excerpt_range: &ExcerptRange<text::Anchor>,
+    ) -> Option<&CompanionExcerptPatch> {
+        let start = excerpt_range.context.start;
+        let excerpts = &self.buffers.get(&start.buffer_id)?.excerpts;
+        let start = self
+            .source_snapshot
+            .anchor_in_buffer(start)?
+            .to_point(self.source_snapshot);
+        excerpts.get(&start)
+    }
+
+    /// Builds the patches of the given excerpts, which belong to one buffer.
+    fn build_missing_patches(&mut self, excerpts: &[BufferExcerpt]) {
+        let Some(((source_buffer, _, first), (_, _, last))) = excerpts.first().zip(excerpts.last())
+        else {
+            return;
+        };
+        let source_buffer_id = source_buffer.remote_id();
+        let min_build_count = match self.buffers.get(&source_buffer_id) {
+            None => 1,
+            Some(built) => {
+                let Some(next_build_count) = built.next_build_count else {
+                    return;
+                };
+                if excerpts
+                    .iter()
+                    .all(|(_, _, excerpt)| self.excerpt_patch(excerpt).is_some())
+                {
+                    return;
+                }
+                next_build_count
+            }
+        };
+        let patches = self
+            .build_patches(source_buffer, first, last, min_build_count)
+            .unwrap_or(BufferPatches::COMPLETE_AND_EMPTY);
+        let built = self
+            .buffers
+            .entry(source_buffer_id)
+            .or_insert(BufferPatches::COMPLETE_AND_EMPTY);
+        built.excerpts.extend(patches.excerpts);
+        built.next_build_count = patches.next_build_count;
+    }
+
+    /// Returns `None` if the buffer has no counterpart on the target side.
+    fn build_patches(
+        &self,
+        source_buffer: &language::BufferSnapshot,
+        first: &ExcerptRange<text::Anchor>,
+        last: &ExcerptRange<text::Anchor>,
+        min_build_count: usize,
+    ) -> Option<BufferPatches> {
+        let source_buffer_id = source_buffer.remote_id();
+        let diff = self.source_snapshot.diff_for_buffer_id(source_buffer_id)?;
+        let target_buffer_id = match self.source_side {
+            SplitSide::Left => diff.buffer_id(),
+            SplitSide::Right => diff.base_text().remote_id(),
+        };
+        let target_buffer = self.target_snapshot.buffer_for_id(target_buffer_id)?;
+
+        let mut excerpts = self
+            .source_snapshot
+            .excerpts_for_buffer(source_buffer_id)
+            .zip(self.target_snapshot.excerpts_for_buffer(target_buffer_id))
+            .collect::<Vec<_>>();
+        let excerpt_count = excerpts.len();
+        let index_of = |excerpt| {
+            excerpts
+                .iter()
+                .position(|(source, _): &(ExcerptRange<_>, _)| source == excerpt)
+        };
+        let run = match index_of(first).zip(index_of(last)) {
+            Some((first, last)) => {
+                let end = (last + 1).max(first + min_build_count).min(excerpt_count);
+                first.min(end.saturating_sub(min_build_count))..end
+            }
+            // An excerpt without a counterpart stays missing. Building all ends the search for it.
+            None => 0..excerpt_count,
+        };
+        let next_build_count = (run != (0..excerpt_count)).then_some(2 * run.len());
+        excerpts.truncate(run.end);
+        excerpts.drain(..run.start);
+
+        let Some(((first, _), (last, _))) = excerpts.first().zip(excerpts.last()) else {
+            return Some(BufferPatches::COMPLETE_AND_EMPTY);
+        };
+        let source_range =
+            first.context.start.to_point(source_buffer)..=last.context.end.to_point(source_buffer);
+        let patch = match self.source_side {
+            SplitSide::Left => diff.patch_for_base_text_range(source_range, target_buffer),
+            SplitSide::Right => diff.patch_for_buffer_range(source_range, source_buffer),
+        };
+        let excerpts = excerpts
+            .into_iter()
+            .map(|(source_excerpt_range, target_excerpt_range)| {
+                let patch = patch_for_excerpt(
+                    self.source_snapshot,
+                    self.target_snapshot,
+                    source_buffer,
+                    target_buffer,
+                    source_excerpt_range,
+                    target_excerpt_range,
+                    &patch,
+                );
+                (patch.source_excerpt_range.start, patch)
+            })
+            .collect();
+        Some(BufferPatches {
+            excerpts,
+            next_build_count,
+        })
+    }
+}
+
+/// Maps a range of whole rows, given a patch from the buffer to the base text that covers it.
 fn buffer_range_to_base_text_range(
     rhs_range: &Range<Point>,
-    diff_snapshot: &BufferDiffSnapshot,
-    rhs_buffer_snapshot: &text::BufferSnapshot,
+    patch: &Patch<Point>,
+    base_text: &text::BufferSnapshot,
 ) -> Range<Point> {
-    let start = diff_snapshot
-        .buffer_point_to_base_text_range(Point::new(rhs_range.start.row, 0), rhs_buffer_snapshot)
+    let start = patch
+        .edit_for_old_position(Point::new(rhs_range.start.row, 0))
+        .new
         .start;
-    let end = diff_snapshot
-        .buffer_point_to_base_text_range(Point::new(rhs_range.end.row, 0), rhs_buffer_snapshot)
+    let end = patch
+        .edit_for_old_position(Point::new(rhs_range.end.row, 0))
+        .new
         .end;
-    let end_column = diff_snapshot.base_text().line_len(end.row);
-    Point::new(start.row, 0)..Point::new(end.row, end_column)
+    Point::new(start.row, 0)..Point::new(end.row, base_text.line_len(end.row))
 }
 
 fn translate_lhs_selections_to_rhs(
@@ -127,16 +323,24 @@ fn translate_lhs_selections_to_rhs(
         let base_text_buffer = diff.read(cx).base_text_buffer();
         let base_text_snapshot = base_text_buffer.read(cx).snapshot();
 
+        let patch = ranges
+            .iter()
+            .map(|range| range.start.0)
+            .min()
+            .zip(ranges.iter().map(|range| range.end.0).max())
+            .map(|(start, end)| {
+                diff_snapshot.patch_for_base_text_range(
+                    base_text_snapshot.offset_to_point(start)
+                        ..=base_text_snapshot.offset_to_point(end),
+                    &rhs_buffer_snapshot,
+                )
+            })
+            .unwrap_or_default();
         let translated_ranges: Vec<Range<BufferOffset>> = ranges
             .iter()
             .map(|range| {
-                let start_point = base_text_snapshot.offset_to_point(range.start.0);
-                let end_point = base_text_snapshot.offset_to_point(range.end.0);
-
-                let rhs_start = diff_snapshot
-                    .base_text_point_to_buffer_point(start_point, &rhs_buffer_snapshot);
-                let rhs_end =
-                    diff_snapshot.base_text_point_to_buffer_point(end_point, &rhs_buffer_snapshot);
+                let rhs_start = patch.old_to_new(base_text_snapshot.offset_to_point(range.start.0));
+                let rhs_end = patch.old_to_new(base_text_snapshot.offset_to_point(range.end.0));
 
                 BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_start))
                     ..BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_end))
@@ -178,126 +382,6 @@ impl DiffHunkRenderer for SplitLhsDiffHunkRenderer {
     }
 }
 
-fn patches_for_range<F>(
-    source_snapshot: &MultiBufferSnapshot,
-    target_snapshot: &MultiBufferSnapshot,
-    source_bounds: Range<MultiBufferPoint>,
-    translate_fn: F,
-) -> Vec<CompanionExcerptPatch>
-where
-    F: Fn(&BufferDiffSnapshot, RangeInclusive<Point>, &text::BufferSnapshot) -> Patch<Point>,
-{
-    struct PendingExcerpt<'a> {
-        source_buffer_snapshot: &'a language::BufferSnapshot,
-        source_excerpt_range: ExcerptRange<text::Anchor>,
-        buffer_point_range: Range<Point>,
-    }
-
-    let mut result = Vec::new();
-    let mut current_buffer_id: Option<BufferId> = None;
-    let mut pending_excerpts: Vec<PendingExcerpt<'_>> = Vec::new();
-    let mut union_context_start: Option<Point> = None;
-    let mut union_context_end: Option<Point> = None;
-
-    let flush_buffer = |pending: &mut Vec<PendingExcerpt>,
-                        union_start: Point,
-                        union_end: Point,
-                        result: &mut Vec<CompanionExcerptPatch>| {
-        let Some(first) = pending.first() else {
-            return;
-        };
-
-        let source_buffer_id = first.source_buffer_snapshot.remote_id();
-        let Some(diff) = source_snapshot.diff_for_buffer_id(source_buffer_id) else {
-            pending.clear();
-            return;
-        };
-        let source_is_lhs = source_buffer_id == diff.base_text().remote_id();
-        let target_buffer_id = if source_is_lhs {
-            diff.buffer_id()
-        } else {
-            diff.base_text().remote_id()
-        };
-        let Some(target_buffer) = target_snapshot.buffer_for_id(target_buffer_id) else {
-            pending.clear();
-            return;
-        };
-        let rhs_buffer = if source_is_lhs {
-            target_buffer
-        } else {
-            &first.source_buffer_snapshot
-        };
-
-        let patch = translate_fn(diff, union_start..=union_end, rhs_buffer);
-
-        let mut source_excerpts = source_snapshot
-            .excerpts_for_buffer(source_buffer_id)
-            .peekable();
-        let mut target_excerpts = target_snapshot
-            .excerpts_for_buffer(target_buffer_id)
-            .peekable();
-
-        for excerpt in pending.drain(..) {
-            while let Some(source_excerpt_range) = source_excerpts.peek()
-                && source_excerpt_range != &excerpt.source_excerpt_range
-            {
-                source_excerpts.next();
-                target_excerpts.next();
-            }
-            if let Some(source_excerpt_range) = source_excerpts.peek()
-                && let Some(target_excerpt_range) = target_excerpts.peek()
-            {
-                result.push(patch_for_excerpt(
-                    source_snapshot,
-                    target_snapshot,
-                    &excerpt.source_buffer_snapshot,
-                    target_buffer,
-                    source_excerpt_range.clone(),
-                    target_excerpt_range.clone(),
-                    &patch,
-                    excerpt.buffer_point_range,
-                ));
-            }
-        }
-    };
-
-    for (buffer_snapshot, source_range, source_excerpt_range) in
-        source_snapshot.range_to_buffer_ranges(source_bounds)
-    {
-        let buffer_id = buffer_snapshot.remote_id();
-
-        if current_buffer_id != Some(buffer_id) {
-            if let (Some(start), Some(end)) = (union_context_start.take(), union_context_end.take())
-            {
-                flush_buffer(&mut pending_excerpts, start, end, &mut result);
-            }
-            current_buffer_id = Some(buffer_id);
-        }
-
-        let buffer_point_range = source_range.to_point(&buffer_snapshot);
-        let source_context_range = source_excerpt_range.context.to_point(&buffer_snapshot);
-
-        union_context_start = Some(union_context_start.map_or(source_context_range.start, |s| {
-            s.min(source_context_range.start)
-        }));
-        union_context_end = Some(union_context_end.map_or(source_context_range.end, |e| {
-            e.max(source_context_range.end)
-        }));
-
-        pending_excerpts.push(PendingExcerpt {
-            source_buffer_snapshot: buffer_snapshot,
-            source_excerpt_range,
-            buffer_point_range,
-        });
-    }
-
-    if let (Some(start), Some(end)) = (union_context_start, union_context_end) {
-        flush_buffer(&mut pending_excerpts, start, end, &mut result);
-    }
-
-    result
-}
-
 fn patch_for_excerpt(
     source_snapshot: &MultiBufferSnapshot,
     target_snapshot: &MultiBufferSnapshot,
@@ -306,7 +390,6 @@ fn patch_for_excerpt(
     source_excerpt_range: ExcerptRange<text::Anchor>,
     target_excerpt_range: ExcerptRange<text::Anchor>,
     patch: &Patch<Point>,
-    source_edited_range: Range<Point>,
 ) -> CompanionExcerptPatch {
     let source_buffer_range = source_excerpt_range
         .context
@@ -329,10 +412,13 @@ fn patch_for_excerpt(
             .expect("buffer should exist in multibuffer"))
         .to_point(target_snapshot);
 
+    let first_edit = patch
+        .edits()
+        .partition_point(|edit| edit.old.end < source_buffer_range.start);
     let edits = patch
         .edits()
         .iter()
-        .skip_while(|edit| edit.old.end < source_buffer_range.start)
+        .skip(first_edit)
         .take_while(|edit| edit.old.start <= source_buffer_range.end)
         .map(|edit| {
             let clamped_source_start = edit.old.start.max(source_buffer_range.start);
@@ -380,10 +466,6 @@ fn patch_for_excerpt(
         merged_edits.push(edit);
     }
 
-    let edited_range = source_multibuffer_range.start
-        + (source_edited_range.start - source_buffer_range.start)
-        ..source_multibuffer_range.start + (source_edited_range.end - source_buffer_range.start);
-
     let source_excerpt_end =
         source_multibuffer_range.start + (source_buffer_range.end - source_buffer_range.start);
     let target_excerpt_end =
@@ -391,7 +473,6 @@ fn patch_for_excerpt(
 
     CompanionExcerptPatch {
         patch: Patch::new(merged_edits),
-        edited_range,
         source_excerpt_range: source_multibuffer_range.start..source_excerpt_end,
         target_excerpt_range: target_multibuffer_range.start..target_excerpt_end,
     }
@@ -762,6 +843,7 @@ impl SplittableEditor {
                     if let Some(lhs) = &this.lhs {
                         let rhs_snapshot = this.rhs_multibuffer.read(cx).snapshot(cx);
                         let lhs_snapshot = lhs.multibuffer.read(cx).snapshot(cx);
+                        let mut patches: HashMap<BufferId, Patch<Point>> = HashMap::default();
                         let rhs_anchors = excerpt_anchors
                             .iter()
                             .filter_map(|anchor| {
@@ -770,10 +852,13 @@ impl SplittableEditor {
                                 let diff = lhs_snapshot.diff_for_buffer_id(anchor.buffer_id)?;
                                 let rhs_buffer_id = diff.buffer_id();
                                 let rhs_buffer = rhs_snapshot.buffer_for_id(rhs_buffer_id)?;
-                                let rhs_point = diff.base_text_point_to_buffer_point(
-                                    anchor.to_point(&lhs_buffer),
-                                    &rhs_buffer,
-                                );
+                                let patch = patches.entry(anchor.buffer_id).or_insert_with(|| {
+                                    diff.patch_for_base_text_range(
+                                        Point::zero()..=lhs_buffer.max_point(),
+                                        rhs_buffer,
+                                    )
+                                });
+                                let rhs_point = patch.old_to_new(anchor.to_point(&lhs_buffer));
                                 rhs_snapshot.anchor_in_excerpt(rhs_buffer.anchor_before(rhs_point))
                             })
                             .collect::<Vec<_>>();
@@ -1333,16 +1418,28 @@ impl SplittableEditor {
 
                 let mut paired_ranges: Vec<(Range<Point>, ExcerptRange<text::Anchor>)> = Vec::new();
 
-                let mut have_excerpt = false;
                 let mut did_merge = false;
-                let rhs_multibuffer_snapshot = rhs_multibuffer.snapshot(cx);
-                for info in rhs_multibuffer_snapshot.excerpts_for_buffer(main_buffer_id) {
-                    have_excerpt = true;
-                    let rhs_context = info.context.to_point(&main_buffer_snapshot);
+                let rhs_excerpts = rhs_multibuffer
+                    .snapshot(cx)
+                    .excerpts_for_buffer(main_buffer_id)
+                    .map(|info| (info.context.to_point(&main_buffer_snapshot), info))
+                    .collect::<Vec<_>>();
+                let have_excerpt = !rhs_excerpts.is_empty();
+                let patch = rhs_excerpts
+                    .first()
+                    .zip(rhs_excerpts.last())
+                    .map(|((first, _), (last, _))| {
+                        diff_snapshot.patch_for_buffer_range(
+                            Point::new(first.start.row, 0)..=last.end,
+                            &main_buffer_snapshot,
+                        )
+                    })
+                    .unwrap_or_default();
+                for (rhs_context, info) in rhs_excerpts {
                     let lhs_context = buffer_range_to_base_text_range(
                         &rhs_context,
-                        &diff_snapshot,
-                        &main_buffer_snapshot,
+                        &patch,
+                        diff_snapshot.base_text(),
                     );
 
                     if let Some((prev_lhs_context, prev_rhs_range)) = paired_ranges.last_mut()
@@ -1937,11 +2034,12 @@ impl SplittableEditor {
                     .unwrap();
                 let lhs_range = lhs_excerpt.context.to_point(&lhs_buffer_snapshot);
                 let rhs_range = rhs_excerpt.context.to_point(&rhs_buffer_snapshot);
-                let expected_lhs_range = buffer_range_to_base_text_range(
-                    &rhs_range,
-                    &diff_snapshot,
-                    &rhs_buffer_snapshot,
+                let patch = diff_snapshot.patch_for_buffer_range(
+                    Point::new(rhs_range.start.row, 0)..=rhs_range.end,
+                    rhs_buffer_snapshot,
                 );
+                let expected_lhs_range =
+                    buffer_range_to_base_text_range(&rhs_range, &patch, diff_snapshot.base_text());
                 assert_eq!(
                     lhs_range, expected_lhs_range,
                     "corresponding lhs excerpt should have a matching range"
@@ -2359,7 +2457,9 @@ mod tests {
     use crate::display_map::{
         BlockPlacement, BlockProperties, BlockStyle, Crease, FoldPlaceholder,
     };
+    use crate::element::SplitSide;
     use crate::inlays::Inlay;
+    use crate::split::CompanionPatches;
     use crate::test::{editor_content_with_blocks_and_width, set_block_content_for_tests};
     use crate::{Editor, SplittableEditor};
     use multi_buffer::MultiBufferOffset;
@@ -6601,6 +6701,95 @@ mod tests {
             § spacer"
                 .unindent(),
             &mut cx,
+        );
+    }
+
+    #[gpui::test]
+    async fn test_companion_patches_are_shared_between_points(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+
+        const EXCERPT_COUNT: u32 = 8;
+        const ROW_PAIRS: u32 = 10 * EXCERPT_COUNT;
+
+        let (editor, mut cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        // Each odd row is a one-line hunk.
+        let base_text = "same\nold\n".repeat(ROW_PAIRS as usize);
+        let current_text = "same\nnew\n".repeat(ROW_PAIRS as usize);
+        let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
+        editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                (0..EXCERPT_COUNT)
+                    .map(|index| Point::new(20 * index, 0)..Point::new(20 * index + 5, 0)),
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        // The diff is not recalculated, so these stay edits since the diff.
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [2, 42].map(|row| (Point::new(row, 0)..Point::new(row, 0), "added\n")),
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let (rhs_snapshot, lhs_snapshot) = editor.update(cx, |editor, cx| {
+            let lhs = editor.lhs.as_ref().expect("should have lhs editor");
+            (
+                editor.rhs_multibuffer.read(cx).snapshot(cx),
+                lhs.multibuffer.read(cx).snapshot(cx),
+            )
+        });
+
+        for (side, source, target) in [
+            (SplitSide::Right, &rhs_snapshot, &lhs_snapshot),
+            (SplitSide::Left, &lhs_snapshot, &rhs_snapshot),
+        ] {
+            let last_row = source.max_point().row;
+            for (rows, expected_built_counts) in [
+                // Builds of 1, 2, 4 and then all 8.
+                ((0..=last_row).collect::<Vec<_>>(), vec![1, 3, 7, 8]),
+                // At the end of the buffer a build extends backward, over excerpts already built.
+                ((0..=last_row).rev().collect(), vec![1, 2, 4, 8]),
+                // The excerpts between distant points are not built.
+                (vec![0, last_row], vec![1, 3]),
+            ] {
+                let mut shared = CompanionPatches::new(side, source, target);
+                let mut built_counts = Vec::new();
+                for row in rows {
+                    let point = Point::new(row, 0);
+                    assert_eq!(
+                        shared.convert_point(point),
+                        CompanionPatches::new(side, source, target).convert_point(point),
+                        "{side:?} row {row}"
+                    );
+                    let [patches] = shared.buffers.values().collect::<Vec<_>>()[..] else {
+                        panic!("both sides show one buffer");
+                    };
+                    if built_counts.last() != Some(&patches.excerpts.len()) {
+                        built_counts.push(patches.excerpts.len());
+                    }
+                }
+                assert_eq!(built_counts, expected_built_counts, "{side:?}");
+            }
+        }
+
+        let mut to_lhs = CompanionPatches::new(SplitSide::Right, &rhs_snapshot, &lhs_snapshot);
+        // Row 1 is the first hunk. The line added at row 2 touches its end, so both are one edit.
+        assert_eq!(
+            to_lhs.convert_point(Point::new(1, 0)),
+            Point::new(1, 0)..Point::new(2, 0)
+        );
+        // Row 4 was row 3 before the line was added, which is the second hunk.
+        assert_eq!(
+            to_lhs.convert_point(Point::new(4, 2)),
+            Point::new(3, 0)..Point::new(4, 0)
         );
     }
 

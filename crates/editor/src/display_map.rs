@@ -133,7 +133,8 @@ use std::{
 };
 
 use crate::{
-    EditorStyle, RowExt, hover_links::InlayHighlight, inlays::Inlay, movement::TextLayoutDetails,
+    EditorStyle, RowExt, element::SplitSide, hover_links::InlayHighlight, inlays::Inlay,
+    movement::TextLayoutDetails, split::CompanionPatches,
 };
 use block_map::{BlockPointCursor, BlockRow, BlockSnapshot};
 use fold_map::{FoldPointCursor, FoldSnapshot};
@@ -197,7 +198,6 @@ type InlayHighlights = TreeMap<HighlightKey, TreeMap<InlayId, (HighlightStyle, I
 #[derive(Debug)]
 pub struct CompanionExcerptPatch {
     pub patch: Patch<MultiBufferPoint>,
-    pub edited_range: Range<MultiBufferPoint>,
     pub source_excerpt_range: Range<MultiBufferPoint>,
     pub target_excerpt_range: Range<MultiBufferPoint>,
 }
@@ -267,62 +267,32 @@ impl Companion {
         }
     }
 
-    pub(crate) fn convert_rows_to_companion(
+    pub(crate) fn patches_to_companion<'a>(
         &self,
         display_map_id: EntityId,
-        companion_snapshot: &MultiBufferSnapshot,
-        our_snapshot: &MultiBufferSnapshot,
-        bounds: Range<MultiBufferPoint>,
-    ) -> Vec<CompanionExcerptPatch> {
-        if self.is_rhs(display_map_id) {
-            crate::split::patches_for_rhs_range(companion_snapshot, our_snapshot, bounds)
+        our_snapshot: &'a MultiBufferSnapshot,
+        companion_snapshot: &'a MultiBufferSnapshot,
+    ) -> CompanionPatches<'a> {
+        let our_side = if self.is_rhs(display_map_id) {
+            SplitSide::Right
         } else {
-            crate::split::patches_for_lhs_range(companion_snapshot, our_snapshot, bounds)
-        }
+            SplitSide::Left
+        };
+        CompanionPatches::new(our_side, our_snapshot, companion_snapshot)
     }
 
-    pub(crate) fn convert_point_from_companion(
+    pub(crate) fn patches_from_companion<'a>(
         &self,
         display_map_id: EntityId,
-        our_snapshot: &MultiBufferSnapshot,
-        companion_snapshot: &MultiBufferSnapshot,
-        point: MultiBufferPoint,
-    ) -> Range<MultiBufferPoint> {
-        let patches = if self.is_rhs(display_map_id) {
-            crate::split::patches_for_lhs_range(our_snapshot, companion_snapshot, point..point)
+        our_snapshot: &'a MultiBufferSnapshot,
+        companion_snapshot: &'a MultiBufferSnapshot,
+    ) -> CompanionPatches<'a> {
+        let companion_side = if self.is_rhs(display_map_id) {
+            SplitSide::Left
         } else {
-            crate::split::patches_for_rhs_range(our_snapshot, companion_snapshot, point..point)
+            SplitSide::Right
         };
-
-        let Some(excerpt) = patches.into_iter().next() else {
-            if cfg!(any(test, debug_assertions)) {
-                assert!(
-                    our_snapshot.max_point() == Point::zero(),
-                    "`patches_for_*_in_range` is only allowed to return an empty vec if the multibuffer is empty"
-                );
-            }
-            return Point::zero()..our_snapshot.max_point();
-        };
-        excerpt.patch.edit_for_old_position(point).new
-    }
-
-    pub(crate) fn convert_point_to_companion(
-        &self,
-        display_map_id: EntityId,
-        our_snapshot: &MultiBufferSnapshot,
-        companion_snapshot: &MultiBufferSnapshot,
-        point: MultiBufferPoint,
-    ) -> Range<MultiBufferPoint> {
-        let patches = if self.is_rhs(display_map_id) {
-            crate::split::patches_for_rhs_range(companion_snapshot, our_snapshot, point..point)
-        } else {
-            crate::split::patches_for_lhs_range(companion_snapshot, our_snapshot, point..point)
-        };
-
-        let Some(excerpt) = patches.into_iter().next() else {
-            return Point::zero()..companion_snapshot.max_point();
-        };
-        excerpt.patch.edit_for_old_position(point).new
+        CompanionPatches::new(companion_side, companion_snapshot, our_snapshot)
     }
 }
 
@@ -502,14 +472,15 @@ impl DisplayMap {
                 self.block_map.folded_buffers.remove(&buffer_id);
             }
 
+            let mut companion_patches = companion.read(cx).patches_to_companion(
+                self.entity_id,
+                snapshot.buffer(),
+                companion_wrap_snapshot.buffer(),
+            );
             for block in all_blocks {
-                let Some(their_block) = block_map::balancing_block(
-                    &block.properties(),
-                    snapshot.buffer(),
-                    companion_wrap_snapshot.buffer(),
-                    self.entity_id,
-                    companion.read(cx),
-                ) else {
+                let Some(their_block) =
+                    block_map::balancing_block(&block.properties(), &mut companion_patches)
+                else {
                     continue;
                 };
                 let their_id = companion_display_map

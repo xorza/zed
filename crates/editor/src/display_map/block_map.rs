@@ -6,6 +6,7 @@ use super::{
 use crate::{
     EditorStyle, GutterDimensions,
     display_map::{Companion, dimensions::RowDelta, wrap_map::WrapRow},
+    split::{CompanionEdit, CompanionPatches},
 };
 use collections::{Bound, HashMap, HashSet};
 use gpui::{AnyElement, App, EntityId, Pixels, Window};
@@ -838,6 +839,11 @@ impl BlockMap {
             ..
         }) = companion_view
         {
+            let mut patches_from_companion = companion.patches_from_companion(
+                display_map_id,
+                wrap_snapshot.buffer_snapshot(),
+                companion_new_snapshot.buffer_snapshot(),
+            );
             let mut companion_edits_in_my_space: Vec<WrapEdit> = companion_edits
                 .clone()
                 .into_inner()
@@ -848,22 +854,8 @@ impl BlockMap {
                     let companion_end = companion_new_snapshot
                         .to_point(WrapPoint::new(edit.new.end, 0), Bias::Left);
 
-                    let my_start = companion
-                        .convert_point_from_companion(
-                            display_map_id,
-                            wrap_snapshot.buffer_snapshot(),
-                            companion_new_snapshot.buffer_snapshot(),
-                            companion_start,
-                        )
-                        .start;
-                    let my_end = companion
-                        .convert_point_from_companion(
-                            display_map_id,
-                            wrap_snapshot.buffer_snapshot(),
-                            companion_new_snapshot.buffer_snapshot(),
-                            companion_end,
-                        )
-                        .end;
+                    let my_start = patches_from_companion.convert_point(companion_start).start;
+                    let my_end = patches_from_companion.convert_point(companion_end).end;
 
                     let mut my_start = wrap_snapshot.make_wrap_point(my_start, Bias::Left);
                     let mut my_end = wrap_snapshot.make_wrap_point(my_end, Bias::Left);
@@ -924,6 +916,14 @@ impl BlockMap {
         let mut tab_point_cursor = wrap_snapshot.tab_point_cursor();
         let mut fold_point_cursor = wrap_snapshot.fold_point_cursor();
         let mut wrap_point_cursor = wrap_snapshot.wrap_point_cursor();
+        let mut companion = companion_view.map(|view| {
+            let companion_patches = view.companion.patches_to_companion(
+                view.display_map_id,
+                buffer,
+                view.companion_wrap_snapshot.buffer_snapshot(),
+            );
+            (view.companion_wrap_snapshot, companion_patches)
+        });
 
         while let Some(edit) = edits.next() {
             let span = ztracing::debug_span!("while edits", edit = ?edit);
@@ -1113,19 +1113,12 @@ impl BlockMap {
                 },
             ));
 
-            if let Some(CompanionView {
-                companion_wrap_snapshot: companion_snapshot,
-                companion,
-                display_map_id,
-                ..
-            }) = companion_view
-            {
+            if let Some((companion_snapshot, companion_patches)) = &mut companion {
                 blocks_in_edit.extend(self.spacer_blocks(
                     (start_bound, end_bound),
                     wrap_snapshot,
                     companion_snapshot,
-                    companion,
-                    display_map_id,
+                    companion_patches,
                 ));
             }
 
@@ -1299,29 +1292,20 @@ impl BlockMap {
         bounds: (Bound<MultiBufferPoint>, Bound<MultiBufferPoint>),
         wrap_snapshot: &WrapSnapshot,
         companion_snapshot: &WrapSnapshot,
-        companion: &Companion,
-        display_map_id: EntityId,
+        companion_patches: &mut CompanionPatches,
     ) -> Vec<(BlockPlacement<WrapRow>, Block)> {
-        let our_buffer = wrap_snapshot.buffer_snapshot();
-        let companion_buffer = companion_snapshot.buffer_snapshot();
-
         let range = match bounds {
             (Bound::Included(start), Bound::Excluded(end)) => start..end,
             (Bound::Included(start), Bound::Unbounded) => start..wrap_snapshot.buffer().max_point(),
             _ => unreachable!(),
         };
-        let mut patches = companion.convert_rows_to_companion(
-            display_map_id,
-            companion_buffer,
-            our_buffer,
-            range,
-        );
-        if let Some(patch) = patches.last()
+        let mut companion_edits = companion_patches.edits_in_range(range);
+        if let Some(edit) = companion_edits.last()
             && let Bound::Excluded(end) = bounds.1
             && end == wrap_snapshot.buffer().max_point()
-            && patch.source_excerpt_range.is_empty()
+            && edit.excerpt.source_excerpt_range.is_empty()
         {
-            patches.pop();
+            companion_edits.pop();
         }
 
         let mut our_inlay_point_cursor = wrap_snapshot.inlay_point_cursor();
@@ -1369,19 +1353,23 @@ impl BlockMap {
 
         let mut result = Vec::new();
 
-        for excerpt in patches {
-            let mut source_points = (excerpt.edited_range.start.row..=excerpt.edited_range.end.row)
+        for CompanionEdit {
+            excerpt,
+            edited_range,
+        } in companion_edits
+        {
+            let mut source_points = (edited_range.start.row..=edited_range.end.row)
                 .map(|row| MultiBufferPoint::new(row, 0))
-                .chain(if excerpt.edited_range.end.column > 0 {
-                    Some(excerpt.edited_range.end)
+                .chain(if edited_range.end.column > 0 {
+                    Some(edited_range.end)
                 } else {
                     None
                 })
                 .peekable();
-            let last_source_point = if excerpt.edited_range.end.column > 0 {
-                excerpt.edited_range.end
+            let last_source_point = if edited_range.end.column > 0 {
+                edited_range.end
             } else {
-                MultiBufferPoint::new(excerpt.edited_range.end.row, 0)
+                MultiBufferPoint::new(edited_range.end.row, 0)
             };
 
             let Some(first_point) = source_points.peek().copied() else {
@@ -1748,20 +1736,14 @@ impl BlockMapReader<'_> {
 
 pub(crate) fn balancing_block(
     my_block: &BlockProperties<Anchor>,
-    my_snapshot: &MultiBufferSnapshot,
-    their_snapshot: &MultiBufferSnapshot,
-    my_display_map_id: EntityId,
-    companion: &Companion,
+    companion_patches: &mut CompanionPatches,
 ) -> Option<BlockProperties<Anchor>> {
     let my_anchor = my_block.placement.start();
-    let my_point = my_anchor.to_point(&my_snapshot);
-    let their_range = companion.convert_point_to_companion(
-        my_display_map_id,
-        my_snapshot,
-        their_snapshot,
-        my_point,
-    );
-    let their_anchor = their_snapshot.anchor_at(their_range.start, my_anchor.bias());
+    let my_point = my_anchor.to_point(companion_patches.source_snapshot());
+    let their_range = companion_patches.convert_point(my_point);
+    let their_anchor = companion_patches
+        .target_snapshot()
+        .anchor_at(their_range.start, my_anchor.bias());
     let their_placement = match my_block.placement {
         BlockPlacement::Above(_) => BlockPlacement::Above(their_anchor),
         BlockPlacement::Below(_) => {
@@ -1818,6 +1800,17 @@ impl BlockMapWriter<'_> {
 
         let mut previous_wrap_row_range: Option<Range<WrapRow>> = None;
         let mut companion_blocks = Vec::new();
+        let mut companion_patches = self
+            .companion
+            .as_ref()
+            .filter(|companion| companion.inverse.is_some())
+            .map(|companion| {
+                companion.companion.patches_to_companion(
+                    companion.display_map_id,
+                    buffer,
+                    companion.companion_wrap_snapshot.buffer(),
+                )
+            });
         for block in blocks {
             if let BlockPlacement::Replace(_) = &block.placement {
                 debug_assert!(block.height.unwrap() > 0);
@@ -1851,16 +1844,8 @@ impl BlockMapWriter<'_> {
             };
 
             // Insert a matching custom block in the companion (if any)
-            if let Some(companion) = &mut self.companion
-                && companion.inverse.is_some()
-            {
-                companion_blocks.extend(balancing_block(
-                    &block,
-                    &buffer,
-                    companion.companion_wrap_snapshot.buffer(),
-                    companion.display_map_id,
-                    companion.companion,
-                ));
+            if let Some(companion_patches) = &mut companion_patches {
+                companion_blocks.extend(balancing_block(&block, companion_patches));
             }
 
             edits = edits.compose([Edit {
