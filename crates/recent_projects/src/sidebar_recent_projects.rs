@@ -11,7 +11,6 @@ use picker::{
     Picker, PickerDelegate,
     highlighted_match_with_paths::{HighlightedMatch, HighlightedMatchWithPaths},
 };
-use remote::RemoteConnectionOptions;
 use settings::Settings;
 use ui::{ButtonLike, KeyBinding, ListItem, ListItemSpacing, Tooltip, prelude::*};
 use util::{ResultExt, paths::PathExt};
@@ -22,7 +21,7 @@ use workspace::{
 
 use zed_actions::OpenRemote;
 
-use crate::{highlights_for_path, icon_for_remote_connection, open_remote_project};
+use crate::{RemoteSettings, highlights_for_path, icon_for_remote_connection, open_remote_project};
 
 pub struct SidebarRecentProjects {
     pub picker: Entity<Picker<SidebarRecentProjectsDelegate>>,
@@ -78,7 +77,7 @@ impl SidebarRecentProjects {
                     .unwrap_or_default();
                 this.update_in(cx, move |this, window, cx| {
                     this.picker.update(cx, move |picker, cx| {
-                        picker.delegate.set_workspaces(workspaces);
+                        picker.delegate.set_workspaces(workspaces, cx);
                         picker.update_matches(picker.query(cx), window, cx)
                     })
                 })
@@ -124,7 +123,8 @@ pub struct SidebarRecentProjectsDelegate {
 }
 
 impl SidebarRecentProjectsDelegate {
-    pub fn set_workspaces(&mut self, workspaces: Vec<RecentWorkspace>) {
+    pub fn set_workspaces(&mut self, mut workspaces: Vec<RecentWorkspace>, cx: &App) {
+        RemoteSettings::get_global(cx).fill_recent_workspaces_from_settings(&mut workspaces);
         self.has_any_non_local_projects = workspaces
             .iter()
             .any(|workspace| !matches!(workspace.location, SerializedWorkspaceLocation::Local));
@@ -252,17 +252,13 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                 }
             }
             SerializedWorkspaceLocation::Remote(connection) => {
-                let mut connection = connection.clone();
+                let connection = connection.clone();
                 workspace.update(cx, |workspace, cx| {
                     let app_state = workspace.app_state().clone();
                     let replace_window = window.window_handle().downcast::<MultiWorkspace>();
                     let open_options = OpenOptions {
                         requesting_window: replace_window,
                         ..Default::default()
-                    };
-                    if let RemoteConnectionOptions::Ssh(connection) = &mut connection {
-                        crate::RemoteSettings::get_global(cx)
-                            .fill_connection_options_from_settings(connection);
                     };
                     let paths = recent_workspace.paths.paths().to_vec();
                     cx.spawn_in(window, async move |_, cx| {
@@ -443,5 +439,66 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                 )
                 .into_any(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use gpui::{TestAppContext, UpdateGlobal};
+    use remote::{RemoteConnectionOptions, SshConnectionOptions};
+    use settings::{SettingsStore, SshConnection};
+    use workspace::{AppState, PathList, WorkspaceId};
+
+    use super::*;
+
+    #[gpui::test]
+    fn recent_ssh_projects_show_the_nickname_from_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            AppState::test(cx);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.remote.ssh_connections = Some(vec![SshConnection {
+                        host: "10.0.0.1".into(),
+                        nickname: Some("workstation".into()),
+                        ..Default::default()
+                    }]);
+                });
+            });
+
+            let paths = PathList::new(&["/project"]);
+            let mut delegate = SidebarRecentProjectsDelegate {
+                workspace: WeakEntity::new_invalid(),
+                window_project_groups: Vec::new(),
+                workspaces: Vec::new(),
+                filtered_workspaces: Vec::new(),
+                selected_index: 0,
+                has_any_non_local_projects: false,
+                focus_handle: cx.focus_handle(),
+            };
+            delegate.set_workspaces(
+                vec![RecentWorkspace {
+                    workspace_id: WorkspaceId::from_i64(1),
+                    location: SerializedWorkspaceLocation::Remote(RemoteConnectionOptions::Ssh(
+                        SshConnectionOptions {
+                            host: "10.0.0.1".into(),
+                            ..Default::default()
+                        },
+                    )),
+                    paths: paths.clone(),
+                    identity_paths: paths,
+                    path_style: None,
+                    timestamp: Utc::now(),
+                }],
+                cx,
+            );
+
+            assert!(delegate.has_any_non_local_projects);
+            let SerializedWorkspaceLocation::Remote(options) = &delegate.workspaces[0].location
+            else {
+                panic!("expected a remote workspace");
+            };
+            assert_eq!(options.display_name(), "workstation");
+        });
     }
 }

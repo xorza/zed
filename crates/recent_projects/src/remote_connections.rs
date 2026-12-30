@@ -17,7 +17,10 @@ use remote::{
 pub use settings::SshConnection;
 use settings::{DevContainerConnection, ExtendingVec, RegisterSetting, Settings, WslConnection};
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
-use workspace::{AppState, MultiWorkspace, OpenOptions, Workspace, find_existing_workspace};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, RecentWorkspace, SerializedWorkspaceLocation, Workspace,
+    find_existing_workspace,
+};
 
 pub use remote_connection::{
     RemoteClientDelegate, RemoteConnectionModal, RemoteConnectionPrompt, SshConnectionHeader,
@@ -45,11 +48,23 @@ impl RemoteSettings {
         let host = options.host.to_string();
         for conn in self.ssh_connections() {
             if conn.host == host && conn.username == options.username && conn.port == options.port {
-                options.nickname = conn.nickname;
-                options.upload_binary_over_ssh = conn.upload_binary_over_ssh.unwrap_or_default();
-                options.args = Some(conn.args);
-                options.port_forwards = conn.port_forwards;
+                *options = SshConnectionOptions {
+                    password: options.password.take(),
+                    ..conn.into()
+                };
                 break;
+            }
+        }
+    }
+
+    /// The workspace database saves only what identifies a connection, so the
+    /// rest, such as the nickname, comes from the settings.
+    pub(crate) fn fill_recent_workspaces_from_settings(&self, workspaces: &mut [RecentWorkspace]) {
+        for workspace in workspaces {
+            if let SerializedWorkspaceLocation::Remote(RemoteConnectionOptions::Ssh(options)) =
+                &mut workspace.location
+            {
+                self.fill_connection_options_from_settings(options);
             }
         }
     }
@@ -614,7 +629,7 @@ mod tests {
             host: "example.com".to_string().into(),
             ..Default::default()
         };
-        // A saved connection keeps its timeout; options built from a URL leave it unset.
+        // A saved connection keeps its timeout; options built without settings leave it unset.
         let saved = RemoteConnectionOptions::Ssh(SshConnectionOptions {
             connection_timeout: Some(30),
             ..host()
